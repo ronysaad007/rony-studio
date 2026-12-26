@@ -77,5 +77,13 @@
 <div id="invoice" class="invoice" aria-hidden="true"></div>
 
 <script src="app.js"></script>
+<!-- If the app could not start, say so and offer a way out. Unsaved changes and the passcode are kept. -->
+<script>
+if (!window.appReady) {
+  document.body.insertAdjacentHTML('beforeend', '<section class="connect"><div class="connect-card stack"><h2>The app could not start</h2><p class="fine">Your bookings are safe in the Google Sheet.</p><button class="btn primary" type="button" id="fixGo">Load again from the Sheet</button><p class="fine">If this keeps happening, close the app fully and open it once more in a few minutes.</p></div></section>');
+  document.getElementById('app').hidden = true;
+  document.getElementById('fixGo').onclick = function () { try { localStorage.removeItem('rs.cache'); } catch (e) {} location.reload(); };
+}
+</script>
 </body>
 </html>

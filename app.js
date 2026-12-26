@@ -54,7 +54,7 @@ let cfg = store.get(CFG_KEY, null);
 let db = store.get(CACHE_KEY, { projects: [], items: [], settings: [] });
 let queue = store.get(QUEUE_KEY, []);
 let lastSync = store.get(APP + '.lastSync', null);
-const ui = { view: 'today', mtab: 'report', filter: 'active', dfilter: 'soon', dShowDone: false, q: '', client: '', calMonth: null, calSel: null, period: 'year', countdown: null };
+const ui = { view: 'today', mtab: 'report', filter: 'active', dfilter: 'soon', dShowDone: false, q: '', client: '', calMonth: null, calSel: null, period: 'year', countdown: null, open: new Set() };
 
 const STATUSES = ['Inquiry', 'Quoted', 'Booked', 'Shot', 'Editing', 'Delivered', 'Cancelled'];
 const FLOW = ['Booked', 'Shot', 'Editing', 'Delivered'];
@@ -96,7 +96,7 @@ function normP(p) {
     date: String(p.date || ''), time: String(p.time || ''), hours: Math.max(0, num(p.hours)), location: String(p.location || ''),
     price: num(p.price), discount: normDisc(p.discount), paid: num(p.paid), payments: normPays(p.payments), expenses: num(p.expenses),
     status: STATUSES.includes(p.status) ? p.status : 'Booked', marketing: bool(p.marketing), posted: bool(p.posted),
-    source: String(p.source || ''), drive: String(p.drive || ''), notes: String(p.notes || ''),
+    noPost: bool(p.noPost), source: String(p.source || ''), drive: String(p.drive || ''), notes: String(p.notes || ''),
     created: String(p.created || today()), updated: String(p.updated || ''),
   };
 }
@@ -106,6 +106,8 @@ const discAmt = (price, d) => { const t = normDisc(d); if (!t) return 0; return 
 const net = p => Math.max(0, num(p.price) - discAmt(p.price, p.discount));
 const discLabel = d => { const t = normDisc(d); return t ? (t.endsWith('%') ? t : money(t)) : ''; };
 const normI = i => ({ id: String(i.id), projectId: String(i.projectId), type: String(i.type || ''), qty: Math.max(1, num(i.qty) || 1), title: String(i.title || ''), status: ITEM_STATUSES.includes(i.status) ? i.status : 'Pending', due: String(i.due || ''), notes: String(i.notes || '') });
+// A deliverable still to do. Once the whole project is Delivered, nothing in it counts as open or late.
+const isOpen = i => i.status !== 'Delivered' && (project(i.projectId) || {}).status !== 'Delivered';
 const itemLabel = i => `${i.qty > 1 ? i.qty + '× ' : ''}${i.title || i.type}`;
 // What each shoot type usually includes, one deliverable per line: "Photos", "2 Reel", "Album +30" (due 30 days after the shoot).
 // Kept in Settings as tpl:<type>; without one, these starting lists apply.
@@ -131,7 +133,7 @@ const pick = (sel, v) => { if (v && ![...sel.options].some(o => o.value === v)) 
 // What is still to deliver for a project, grouped by type: "Reel ×2 · Photos".
 function leftSummary(id) {
   const by = {};
-  itemsOf(id).filter(i => i.status !== 'Delivered').forEach(i => { const k = i.type || i.title || 'Other'; by[k] = (by[k] || 0) + i.qty; });
+  itemsOf(id).filter(isOpen).forEach(i => { const k = i.type || i.title || 'Other'; by[k] = (by[k] || 0) + i.qty; });
   return Object.entries(by).map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join(' · ');
 }
 const normX = x => ({ id: String(x.id), date: String(x.date || today()), category: String(x.category || 'Other'), amount: num(x.amount), projectId: String(x.projectId || ''), note: String(x.note || ''), created: String(x.created || today()) });
@@ -194,11 +196,21 @@ const cost = p => p.expenses + crewCost(p.id) + linkedCost(p.id);
 const profit = p => net(p) - cost(p);
 const thisMonth = () => today().slice(0, 7);
 const monthName = mk => `${MONTHS[+mk.slice(5) - 1]} ${mk.slice(0, 4)}`;
-const addMonths = (s, n) => { const d = parseDay(s); d.setMonth(d.getMonth() + n); return ymd(d); };
+// The same day n months on; the 31st becomes the last day of a shorter month.
+const addMonths = (s, n) => { const d = parseDay(s), day = d.getDate(); d.setDate(1); d.setMonth(d.getMonth() + n); d.setDate(Math.min(day, new Date(d.getFullYear(), d.getMonth() + 1, 0).getDate())); return ymd(d); };
 const paidMonths = r => r.paidMonths.split(',').map(s => s.trim()).filter(Boolean);
 // Retainer fees you received for a month (YYYY-MM).
 const retIncome = mk => db.retainers.reduce((s, r) => s + (paidMonths(r).includes(mk) ? r.fee : 0), 0);
-const retDue = r => r.status === 'Active' && r.fee > 0 && !paidMonths(r).includes(thisMonth()) && (!r.start || r.start.slice(0, 7) <= thisMonth());
+// Every month since the start that isn't marked paid (up to a year back), oldest first, so a missed one never disappears.
+function retMissing(r) {
+  if (r.status !== 'Active' || !r.fee) return [];
+  const now = thisMonth(), paid = paidMonths(r), out = [], from = (r.start || r.created).slice(0, 7);
+  for (let k = -11; k <= 0; k++) { const mk = addMonths(now + '-01', k).slice(0, 7); if (mk >= from && !paid.includes(mk)) out.push(mk); }
+  return out;
+}
+const retDue = r => retMissing(r).length > 0;
+const retOwed = r => retMissing(r).length * r.fee;
+const monthList = ms => ms.map(m => MONTHS[+m.slice(5) - 1]).join(', ');
 const dayOf = p => p.date || p.created;
 function payState(p) {
   if (p.marketing) return ['Free shoot', 't-info'];
@@ -215,13 +227,14 @@ async function api(body) {
   const res = await fetch(cfg.url, {
     method: 'POST', redirect: 'follow',
     headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-    body: JSON.stringify({ ...body, key: cfg.key }),
+    body: JSON.stringify({ ...body, key: cfg.key, token: cfg.token }),
   });
   let json;
   try { json = await res.json(); } catch (e) { throw new Error('The Sheet did not answer. Check the web app link.'); }
   if (!json.ok) {
     if (json.error === 'Wrong passcode' && store.get(CFG_KEY, null)) relock();
-    throw new Error(json.error || 'Request failed');
+    // refused: the Sheet answered but could not do it (not a connection or passcode problem).
+    throw Object.assign(new Error(json.error || 'Request failed'), { refused: !/passcode|wrong tries/i.test(json.error || '') });
   }
   return json;
 }
@@ -239,6 +252,19 @@ function setSync(state, txt) {
   $('#syncTxt').textContent = txt;
   b.title = lastSync ? `Last synced ${new Date(lastSync).toLocaleString()}` : 'Sync now';
 }
+// A change the Sheet refuses 3 times is set aside, so everything after it still saves. It stays on this device and
+// in what you see, and pressing Sync tries it again.
+const PARK_KEY = APP + '.parked';
+let parked = store.get(PARK_KEY, []);
+const wait = ms => new Promise(ok => setTimeout(ok, ms));
+const syncedTxt = () => (parked.length ? `${parked.length} not saved` : 'Synced');
+function reapply(ops) {
+  ops.forEach(op => {
+    const rows = db[op.table]; if (!rows) return;
+    if (op.action === 'delete') db[op.table] = rows.filter(x => !op.ids.includes(x.id));
+    else (op.rows || []).forEach(r => { const i = rows.findIndex(x => x.id === r.id); if (i === -1) rows.push(r); else rows[i] = r; });
+  });
+}
 let flushing = false;
 async function flush() {
   if (flushing || !cfg) return !queue.length;
@@ -246,10 +272,17 @@ async function flush() {
   try {
     while (queue.length) {
       setSync('busy', `Saving ${queue.length}`);
-      await api(queue[0]);
+      for (let n = 1; ; n++) {
+        try { await api(queue[0]); break; } catch (e) {
+          if (!e.refused) throw e;
+          if (n < 3) { await wait(700); continue; }
+          parked.push(queue[0]); store.set(PARK_KEY, parked);
+          toast(`One change could not be saved: ${e.message}`, true); break;
+        }
+      }
       queue.shift(); saveLocal();
     }
-    setSync('ok', 'Synced');
+    setSync(parked.length ? 'off' : 'ok', syncedTxt());
     return true;
   } catch (e) {
     setSync('off', navigator.onLine ? 'Not saved' : 'Offline');
@@ -261,6 +294,7 @@ let localRev = 0;
 function push(op) { localRev++; queue.push(op); saveLocal(); flush(); }
 async function pull(silent) {
   if (!cfg) return;
+  if (!silent && parked.length) { queue.push(...parked); parked = []; store.del(PARK_KEY); saveLocal(); }
   if (!(await flush())) { if (!silent) toast('Changes are waiting to be saved. Check your connection.', true); return; }
   setSync('busy', 'Syncing');
   const rev = localRev;
@@ -274,15 +308,31 @@ async function pull(silent) {
       docs: (j.docs || []).map(normD),
       settings: (j.settings || []).map(s => ({ id: String(s.id), value: String(s.value ?? '') })),
     };
+    reapply(parked);
+    if (j.token && cfg && cfg.token !== j.token) { cfg.token = j.token; store.set(CFG_KEY, cfg); }
     lastSync = Date.now(); store.set(APP + '.lastSync', lastSync);
     store.set(APP + '.disc', (j.projects || []).some(r => 'discount' in r));
     store.set(APP + '.cols', [...new Set((j.projects || []).flatMap(r => Object.keys(r)))]);
     store.set(APP + '.auto', j.schema === 'auto');
-    saveLocal(); setSync('ok', 'Synced'); ui.keepScroll = true; render();
+    store.set(APP + '.backup', j.backup === undefined ? null : j.backup);
+    addRepeats(); saveLocal(); setSync(parked.length ? 'off' : 'ok', syncedTxt());
+    // Never redraw a page someone is typing in.
+    if (!typing()) { ui.keepScroll = true; render(); }
+    backupIfDue();
   } catch (e) {
     setSync('off', 'Offline');
     if (!silent) toast(e.message, true);
   }
+}
+const typing = () => (ui.view === 'settings' && ui.setDirty) || !!(document.activeElement && document.activeElement.matches('#view input, #view textarea, #view select'));
+// Once a week the Sheet copies itself to a backup file (needs the newer Apps Script, which reports the last one).
+let backing = false;
+async function backupIfDue(force) {
+  const last = store.get(APP + '.backup', null);
+  if (last === null || backing || (!force && last && daysBetween(last.slice(0, 10), today()) < 7)) return false;
+  backing = true;
+  try { const j = await api({ action: 'backup' }); store.set(APP + '.backup', j.backup); return true; }
+  catch (e) { console.warn(e); return false; } finally { backing = false; }
 }
 // Replace a project's child rows (deliverables or team) and sync only what changed.
 function saveChildren(table, projectId, rows) {
@@ -308,6 +358,22 @@ function saveRow(table, row) {
 }
 function deleteRow(table, id) { db[table] = db[table].filter(x => x.id !== id); saveLocal(); push({ action: 'delete', table, ids: [id] }); }
 function patchProject(id, patch) { const p = project(id); if (!p) return; if ('paid' in patch) patch.payments = syncPays(p, patch.paid); Object.assign(p, patch); saveProject(p); render(); }
+// "Jane" for "Jane Doe", "Dr. Jane" for "Dr. Jane Doe".
+const firstName = n => { const w = String(n || '').trim().split(/\s+/); return (/^(dr|mr|mrs|ms|eng)\.?$/i.test(w[0]) && w[1] ? w[0] + ' ' + w[1] : w[0]) || 'there'; };
+// Move a project to another stage. Delivered also ticks off what was still open in it; Undo puts it all back.
+function setStatus(id, to) {
+  const p = project(id); if (!p || p.status === to) return;
+  const from = p.status, open = to === 'Delivered' ? itemsOf(id).filter(i => i.status !== 'Delivered').map(i => ({ ...i })) : [];
+  p.status = to; saveProject(p);
+  if (open.length) saveItems(open.map(i => ({ ...i, status: 'Delivered' })));
+  ui.keepScroll = true; render();
+  toast(`${p.title || p.code} → ${to}${open.length ? ` · ${open.length} deliverable${open.length === 1 ? '' : 's'} ticked off` : ''}`, false, () => {
+    const now = project(id); if (!now) return;
+    now.status = from; saveProject(now); if (open.length) saveItems(open);
+    ui.keepScroll = true; render();
+  });
+}
+function saveItems(rows) { rows.forEach(r => { const i = db.items.findIndex(x => x.id === r.id); if (i !== -1) db.items[i] = r; }); push({ action: 'upsert', table: 'items', rows }); }
 function patchItem(id, patch) { const it = db.items.find(x => x.id === id); if (!it) return; Object.assign(it, patch); saveLocal(); push({ action: 'upsert', table: 'items', rows: [it] }); render(); }
 function deleteProject(id) {
   db.projects = db.projects.filter(p => p.id !== id);
@@ -326,9 +392,10 @@ function toggleRetMonth(id, mk) {
 
 // ───────────────────────────── toast ─────────────────────────────
 let toastT;
-function toast(msg, err) {
-  const t = $('#toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); t.hidden = false;
-  clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, err ? 5000 : 2600);
+function toast(msg, err, undo) {
+  const t = $('#toast'); t.textContent = msg;
+  if (undo) { const b = document.createElement('button'); b.type = 'button'; b.textContent = 'Undo'; b.onclick = () => { t.hidden = true; undo(); }; t.append(b); } t.className = 'toast' + (err ? ' err' : ''); t.hidden = false;
+  clearTimeout(toastT); toastT = setTimeout(() => { t.hidden = true; }, undo ? 7000 : err ? 5000 : 2600);
 }
 
 // ───────────────────────────── WhatsApp ─────────────────────────────
@@ -339,7 +406,7 @@ function waNumber(phone) {
   return d;
 }
 function waText(p, kind) {
-  const first = p.client.split(/\s+/)[0] || 'there';
+  const first = firstName(p.client);
   const when = p.date ? `${fmtDate(p.date)}${p.time ? ' at ' + fmtTime(p.time) : ''}${p.hours ? ` (${fmtHours(p.hours)})` : ''}` : 'the date we agreed';
   const name = setting('businessName');
   if (kind === 'confirm') return `Hi ${first}, this is ${name}. Your ${p.type || 'shoot'} is confirmed for ${when}${p.location && !/^https?:/.test(p.location) ? ' at ' + p.location : ''}.${p.price ? ` Total: ${money(net(p))}${p.paid ? `, received ${money(p.paid)}` : ''}.` : ''} Looking forward to it!`;
@@ -353,8 +420,8 @@ const waLink = (p, kind) => `https://wa.me/${waNumber(p.phone)}?text=${encodeURI
 const waBtn = (p, kind, label) => (waNumber(p.phone) ? `<a class="btn sm wa" href="${waLink(p, kind)}" target="_blank" rel="noopener">${esc(label)}</a>` : '');
 function waRetBtn(r) {
   if (!waNumber(r.phone)) return '';
-  const first = r.client.split(/\s+/)[0] || 'there';
-  const text = `Hi ${first}, hope you're well! A friendly reminder that the ${monthName(thisMonth())} fee for ${r.brand || 'your page'} (${money(r.fee)}) is due.${setting('payInfo') ? '\n\n' + setting('payInfo') : ''}\n\nThank you! — ${setting('businessName')}`;
+  const first = firstName(r.client);
+  const text = `Hi ${first}, hope you're well! A friendly reminder that the ${monthList(retMissing(r))} fee for ${r.brand || 'your page'} (${money(retOwed(r))}) is due.${setting('payInfo') ? '\n\n' + setting('payInfo') : ''}\n\nThank you! — ${setting('businessName')}`;
   return `<a class="btn sm wa" href="https://wa.me/${waNumber(r.phone)}?text=${encodeURIComponent(text)}" target="_blank" rel="noopener">Remind</a>`;
 }
 
@@ -375,12 +442,12 @@ function alerts() {
       out.push({ g: 'Missing info', money: true, sev: 'info', p, title: `${p.title} has no price`, sub: ref, act: 'open' });
     if (['Shot', 'Editing'].includes(p.status) && p.date && daysBetween(p.date, t) > deliverDays && !itemsOf(p.id).some(i => i.due >= t))
       out.push({ g: 'Delivery taking long', sev: 'warn', p, title: `${p.title} shot ${daysBetween(p.date, t)} days ago`, sub: 'Not delivered yet', act: 'open' });
-    if (p.marketing && !p.posted && (p.status === 'Delivered' || (p.date && daysBetween(p.date, t) > postDays)))
+    if (p.marketing && !p.posted && !p.noPost && (p.status === 'Delivered' || (p.date && daysBetween(p.date, t) > postDays)))
       out.push({ g: 'Post on your page', sev: 'acc', p, title: `${p.title}`, sub: 'Free shoot, not posted yet', act: 'posted' });
   });
   db.items.forEach(i => {
     const p = project(i.projectId);
-    if (!booked(p) || i.status === 'Delivered' || !i.due) return;
+    if (!booked(p) || !isOpen(i) || !i.due) return;
     if (i.due < t) out.push({ g: 'Overdue deliveries', sev: 'bad', p, item: i, title: `${itemLabel(i)} · ${p.title}`, sub: `Was due ${fmtDate(i.due)} (${daysBetween(i.due, t)} days late)`, act: 'item' });
     else if (i.due <= addDays(t, 1)) out.push({ g: 'Due soon', sev: 'warn', p, item: i, title: `${itemLabel(i)} · ${p.title}`, sub: `Due ${i.due === t ? 'today' : 'tomorrow'}`, act: 'item' });
   });
@@ -390,7 +457,7 @@ function alerts() {
     out.push({ g: 'Pay your team', money: true, sev: 'warn', p, crew: c, title: `${money(c.fee)} to ${c.name || 'your ' + c.role.toLowerCase()}`, sub: `${c.role} · ${p.title}`, act: 'crew' });
   });
   db.retainers.filter(r => r.status === 'Active').forEach(r => {
-    if (retDue(r)) out.push({ g: 'Collect payment', money: true, sev: 'bad', r, title: `${money(r.fee)} · ${r.client} monthly fee`, sub: `${monthName(thisMonth())} not received yet`, act: 'ret-pay' });
+    if (retDue(r)) out.push({ g: 'Collect payment', money: true, sev: 'bad', r, title: `${money(retOwed(r))} · ${r.client} monthly fee`, sub: `${monthList(retMissing(r))} not received yet`, act: 'ret-pay' });
     if (r.nextReport && r.nextReport <= t) out.push({ g: 'Retainer tasks', sev: 'info', r, title: `Send ${r.client} their monthly report`, sub: `Due ${fmtDate(r.nextReport)}`, act: 'ret-report' });
     if (r.renewal && r.renewal >= t && r.renewal <= addDays(t, 14)) out.push({ g: 'Retainer tasks', sev: 'info', r, title: `${r.client} renews ${fmtDate(r.renewal)}`, sub: 'Talk to them about the next term', act: 'ret-open' });
   });
@@ -399,7 +466,7 @@ function alerts() {
 function alertActions(a) {
   if (a.r) {
     const open = `<button class="btn sm ghost" data-ret-open="${a.r.id}">Open</button>`;
-    if (a.act === 'ret-pay') return `${waRetBtn(a.r)}<button class="btn sm" data-ret-month="${a.r.id}" data-m="${thisMonth()}">Mark paid</button>`;
+    if (a.act === 'ret-pay') return `${waRetBtn(a.r)}<button class="btn sm" data-ret-month="${a.r.id}" data-m="${retMissing(a.r)[0]}">Mark ${monthList(retMissing(a.r).slice(0, 1))} paid</button>`;
     if (a.act === 'ret-report') return `<button class="btn sm" data-ret-report="${a.r.id}">Report sent</button>${open}`;
     return open;
   }
@@ -442,12 +509,13 @@ function dateBlock(p) {
 }
 function projectRow(p) {
   const [pay, payCls] = payState(p);
-  const its = itemsOf(p.id), done = its.filter(i => i.status === 'Delivered').length, left = leftSummary(p.id);
+  const its = itemsOf(p.id), done = its.filter(i => !isOpen(i)).length, left = leftSummary(p.id);
   return `<div class="row ${p.status === 'Cancelled' ? 'cancelled' : ''}" data-open="${p.id}" role="button" tabindex="0">
     ${dateBlock(p)}
     <div class="main"><strong>${esc(p.title || p.client)}</strong>
       <small>${esc(p.client)}${p.type ? ' · ' + esc(p.type) : ''}${timeAndHours(p) ? ' · ' + timeAndHours(p) : ''}${its.length ? ` · ${done}/${its.length} delivered` : ''}${left ? ` · left: ${esc(left)}` : ''}</small></div>
     ${steps(p)}
+    <div class="step-m"><span class="tag ${STATUS_TAG[p.status]}">${p.status}</span>${NEXT[p.status] ? `<button type="button" class="linkbtn" data-status="${p.id}" data-to="${NEXT[p.status][0]}">${NEXT[p.status][1]} →</button>` : ''}</div>
     <div class="money"><b>${p.marketing ? 'Free' : money(net(p))}</b><span class="tag ${payCls}">${pay}${!p.marketing && balance(p) && p.paid ? ' · ' + money(balance(p)) + ' left' : ''}</span></div>
   </div>`;
 }
@@ -455,18 +523,37 @@ const clientNames = () => [...new Set(db.projects.map(p => p.client).filter(Bool
 
 // ───────────────────────────── views ─────────────────────────────
 // One page for "what do I do today": money to collect, deliveries, shoots, loose ends, then the month.
+// One client's unpaid work, for a statement: shot or delivered projects with a balance, oldest first.
+const dueNow = p => ['Shot', 'Editing', 'Delivered'].includes(p.status) || (!!p.date && p.date < today());
+const owedBy = key => db.projects.filter(p => clientKey(p) === key && booked(p) && !p.marketing && balance(p) > 0 && dueNow(p)).sort((a, b) => dayOf(a).localeCompare(dayOf(b)));
+function waStatement(key) {
+  const ps = owedBy(key); if (!ps.length) return '';
+  const ph = ps.map(p => waNumber(p.phone)).filter(Boolean).pop(); if (!ph) return '';
+  const total = ps.reduce((a, p) => a + balance(p), 0);
+  const text = `Hi ${firstName(ps[0].client)}, hope you're well! Here is what is still open:\n${ps.map(p => `• ${p.title}${p.date ? ' (' + docDate(p.date) + ')' : ''}: ${money(balance(p))}`).join('\n')}\n\nTotal: ${money(total)}${setting('payInfo') ? '\n\n' + setting('payInfo') : ''}\n\nThank you! — ${setting('businessName')}`;
+  return `<a class="btn sm wa" href="https://wa.me/${ph}?text=${encodeURIComponent(text)}" target="_blank" rel="noopener">Remind</a>`;
+}
+// A statement is made fresh from today's numbers each time; it isn't kept with the invoices.
+function statementDoc(key) {
+  const ps = owedBy(key); if (!ps.length) return null;
+  const last = ps[ps.length - 1], info = clientInfo(last), pickOf = k => ps.map(p => p[k]).filter(Boolean).pop() || '';
+  const inv = p => { const d = docsOf(p.id).find(x => x.kind === 'invoice'); return d ? d.no : p.code; };
+  const rows = ps.map(p => ({ no: inv(p), title: p.title, date: p.date, price: net(p), paid: p.paid, due: balance(p) }));
+  const { biz, payInfo } = docSnapshot(last, 'invoice');
+  const s = { kind: 'statement', client: last.client, phone: pickOf('phone'), email: pickOf('email'), trn: info.trn || '', address: info.address || '', rows, total: rows.reduce((a, r) => a + r.due, 0), payInfo, biz };
+  return { id: '', kind: 'statement', no: 'ST-' + today().replace(/-/g, ''), date: today(), client: last.client, data: JSON.stringify(s) };
+}
 // Everything still owed to you: balances after the shoot, deposits before it, retainer fees.
 function collectPanel() {
   const t = today();
-  const dueNow = p => ['Shot', 'Editing', 'Delivered'].includes(p.status) || (p.date && p.date < t);
   const owed = db.projects.filter(p => booked(p) && !p.marketing && balance(p) > 0)
     .sort((a, b) => dueNow(b) - dueNow(a) || dayOf(a).localeCompare(dayOf(b)));
   const rets = db.retainers.filter(retDue);
   // Before the shoot, a quotation's unpaid deposit is what to chase.
   const deps = owed.filter(p => !dueNow(p)).concat(db.projects.filter(p => p.status === 'Quoted' && !p.marketing)).map(p => ({ p, dep: depositOf(p) })).filter(x => x.dep && x.dep.left)
     .sort((a, b) => (a.dep.due || '9999').localeCompare(b.dep.due || '9999'));
-  const owedTotal = owed.reduce((s, p) => s + balance(p), 0) + rets.reduce((s, r) => s + r.fee, 0);
-  const nowTotal = owed.filter(dueNow).reduce((s, p) => s + balance(p), 0) + rets.reduce((s, r) => s + r.fee, 0)
+  const owedTotal = owed.reduce((s, p) => s + balance(p), 0) + rets.reduce((s, r) => s + retOwed(r), 0);
+  const nowTotal = owed.filter(dueNow).reduce((s, p) => s + balance(p), 0) + rets.reduce((s, r) => s + retOwed(r), 0)
     + deps.filter(x => x.dep.due && x.dep.due <= t).reduce((s, x) => s + x.dep.left, 0);
   const collectRow = p => `<div class="alert ${dueNow(p) ? 'bad' : 'info'}" data-open="${p.id}" data-ptab="money" role="button" tabindex="0"><i class="sev"></i>
     <div><b>${money(balance(p))} · ${esc(p.title)}</b><small>${esc(p.client)} · ${p.paid ? `paid ${money(p.paid)} of ${money(net(p))}` : 'nothing paid yet'} · ${p.date ? (dueNow(p) ? 'shot ' : 'shoot ') + fmtDate(p.date) : 'no date'}</small></div>
@@ -474,40 +561,63 @@ function collectPanel() {
   const depRow = ({ p, dep }) => { const late = dep.due && dep.due < t; return `<div class="alert ${late ? 'bad' : 'warn'}" data-open="${p.id}" data-ptab="money" role="button" tabindex="0"><i class="sev"></i>
     <div><b>${money(dep.left)} deposit · ${esc(p.title)}${p.status === 'Quoted' ? ' <span class="tag t-acc">Quote</span>' : ''}</b><small>${esc(p.client)} · ${dep.due ? (late ? `was due ${fmtDate(dep.due)} (${daysBetween(dep.due, t)} days late)` : dep.due === t ? 'due today' : 'due ' + fmtDate(dep.due)) : 'no due date'} · ${esc(dep.no)}${p.date ? ' · shoot ' + fmtDate(p.date) : ''}</small></div>
     <div class="acts">${waBtn(p, 'deposit', 'Remind')}<button class="btn sm" data-dep-paid="${p.id}">Deposit paid</button></div></div>`; };
-  const retRow = r => `<div class="alert bad" data-ret-open="${r.id}" role="button" tabindex="0"><i class="sev"></i><div><b>${money(r.fee)} · ${esc(r.client)} monthly fee</b><small>${monthName(thisMonth())} not received yet</small></div><div class="acts">${waRetBtn(r)}<button class="btn sm" data-ret-month="${r.id}" data-m="${thisMonth()}">Mark paid</button></div></div>`;
+  const retRow = r => { const ms = retMissing(r); return `<div class="alert bad" data-ret-open="${r.id}" role="button" tabindex="0"><i class="sev"></i><div><b>${money(retOwed(r))} · ${esc(r.client)} monthly fee</b><small>${monthList(ms)} not received yet</small></div><div class="acts">${waRetBtn(r)}<button class="btn sm" data-ret-month="${r.id}" data-m="${ms[0]}">Mark ${monthList(ms.slice(0, 1))} paid</button></div></div>`; };
+  // Several unpaid projects for one client fold into one line, with one reminder and one statement.
+  const dueRows = () => {
+    const by = new Map(); owed.filter(dueNow).forEach(p => { const k = clientKey(p) || p.id; by.set(k, (by.get(k) || []).concat(p)); });
+    return [...by].map(([k, ps]) => (ps.length < 2 ? collectRow(ps[0]) : `<details class="owes" data-keep="owe:${esc(k)}" ${ui.open.has('owe:' + k) ? 'open' : ''}><summary class="alert bad"><i class="sev"></i><div><b>${money(ps.reduce((a, p) => a + balance(p), 0))} · ${esc(ps[ps.length - 1].client)}</b><small>${ps.length} projects, tap to see them</small></div>
+      <div class="acts">${waStatement(k)}<button type="button" class="btn sm" data-statement="${esc(k)}">Statement PDF</button></div></summary><div class="alerts">${ps.map(collectRow).join('')}</div></details>`));
+  };
   const grp = (label, rows) => (rows.length ? `<div class="alert-group">${label} <span class="n">${rows.length}</span></div>${rows.join('')}` : '');
-  const collect = owed.length || rets.length ? `<div class="alerts">${grp('Due now', owed.filter(dueNow).map(collectRow).concat(rets.map(retRow)))}${grp('Deposits', deps.map(depRow))}${grp('Booked, not shot yet', owed.filter(p => !dueNow(p) && !deps.some(x => x.p === p)).map(collectRow))}</div>` : '<p class="allclear">Everyone has paid.</p>';
+  const collect = owed.length || rets.length ? `<div class="alerts">${grp('Due now', dueRows().concat(rets.map(retRow)))}${grp('Deposits', deps.map(depRow))}${grp('Booked, not shot yet', owed.filter(p => !dueNow(p) && !deps.some(x => x.p === p)).map(collectRow))}</div>` : '<p class="allclear">Everyone has paid.</p>';
   return `<div class="ph"><h2>To collect</h2><small>${money(owedTotal)} in total${nowTotal ? ' · ' + money(nowTotal) + ' due now' : ''}</small></div>${collect}`;
 }
 
+// Past clients worth a message: worked with you, nothing since 45 days, nothing coming up, not messaged in the last 60.
+function followUps() {
+  const t = today();
+  return [...clientMap().values()].map(c => {
+    const ps = c.projects.filter(booked), last = ps.map(p => p.date).filter(Boolean).sort().pop() || '';
+    return { c, last, p: ps[ps.length - 1], open: c.projects.some(p => ACTIVE.includes(p.status)) };
+  }).filter(x => x.last && !x.open && waNumber(x.c.phone) && !x.c.owed && daysBetween(x.last, t) >= 45)
+    .filter(x => { const ping = clientInfo(x.p).ping; return !ping || daysBetween(ping, t) >= 60; })
+    .sort((a, b) => b.c.value - a.c.value);
+}
+function followPanel() {
+  const all = followUps(); if (!all.length) return '';
+  const text = x => `Hi ${firstName(x.c.name)}, this is ${setting('businessName')}. Hope you're doing well! I enjoyed working with you on “${x.p.title}”. If you have anything coming up, I'd love to shoot it for you.`;
+  return `<section class="panel"><div class="ph"><h2>Say hi again</h2><small>past clients</small></div>
+    <div class="mini">${all.slice(0, 3).map(x => `<div class="mini-it flat"><div><b>${esc(x.c.name)}</b><small>last shoot ${fmtDate(x.last)} · ${x.c.n} project${x.c.n === 1 ? '' : 's'}</small></div>
+      <div class="r acts"><a class="btn sm wa" data-ping="${x.p.id}" href="https://wa.me/${waNumber(x.c.phone)}?text=${encodeURIComponent(text(x))}" target="_blank" rel="noopener">Message</a><button type="button" class="btn sm ghost" data-ping="${x.p.id}">Not now</button></div></div>`).join('')}</div></section>`;
+}
 // Today: what's booked, what's still to deliver, and a quick way to add a booking. Money lives on the Money page.
 function renderToday() {
   const t = today(), now = new Date(), week = addDays(t, 7);
   const upcoming = db.projects.filter(p => p.date >= t && booked(p) && p.status !== 'Delivered').sort((a, b) => (a.date + a.time).localeCompare(b.date + b.time));
   const next = upcoming[0], thisWeek = upcoming.filter(p => p.date <= week).length;
   const inquiries = db.projects.filter(p => ['Inquiry', 'Quoted'].includes(p.status)).sort((a, b) => (a.date || '9999').localeCompare(b.date || '9999'));
-  const openItems = db.items.filter(i => i.status !== 'Delivered' && booked(project(i.projectId)));
+  const openItems = db.items.filter(i => isOpen(i) && booked(project(i.projectId)));
   const late = openItems.filter(i => i.due && i.due < t).length, soon = openItems.filter(i => i.due && i.due >= t && i.due <= week).length;
-  const rest = alerts().filter(a => !a.money && !['Overdue deliveries', 'Due soon'].includes(a.g));
+  const rest = alerts().filter(a => !a.money && !['Overdue deliveries', 'Due soon'].includes(a.g)
+    && !(a.g === 'Delivery taking long' && leftSummary(a.p.id))); // already under Deliveries
   const hour = now.getHours();
   const greet = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
   const loc = p => (p.location ? (/^https?:/.test(p.location) ? `<a class="linkbtn" href="${esc(p.location)}" target="_blank" rel="noopener">Open location ↗</a>` : esc(p.location)) : '');
   const side = `${inquiries.length ? `<section class="panel"><div class="ph"><h2>Inquiries &amp; quotes</h2><small>waiting to confirm</small></div><div class="mini">${inquiries.slice(0, 6).map(p => `<div class="mini-it" data-open="${p.id}" role="button" tabindex="0"><div><b>${esc(p.title || p.client)}</b><small>${esc(p.client)}${p.type ? ' · ' + esc(p.type) : ''}</small></div><div class="r"><span class="tag ${STATUS_TAG[p.status]}">${p.status === 'Quoted' ? 'Quote sent' : 'Inquiry'}</span><small>${p.date ? fmtDate(p.date) : 'No date'}</small></div></div>`).join('')}</div>
       ${inquiries.length > 6 ? `<a class="linkbtn" href="#projects/board">All ${inquiries.length} on the board →</a>` : ''}</section>` : ''}
-    ${rest.length ? `<section class="panel"><div class="ph"><h2>Also needs you</h2><small>${rest.length} item${rest.length === 1 ? '' : 's'}</small></div>${renderAlerts(rest)}</section>` : ''}`;
+    ${rest.length ? `<section class="panel"><div class="ph"><h2>Also needs you</h2><small>${rest.length} item${rest.length === 1 ? '' : 's'}</small></div>${renderAlerts(rest)}</section>` : ''}${followPanel()}`;
   const main = `<section class="panel" id="t-shoots"><div class="ph"><h2>Upcoming shoots</h2><button class="linkbtn" data-jump="t-cal">Calendar ↓</button></div>
         ${next ? `<div class="hero"><div><div class="label">Next · ${esc(next.code)}</div><h3>${esc(next.title)}</h3>
           <div class="meta"><span>${fmtDate(next.date)}${timeAndHours(next) ? ' · ' + timeAndHours(next) : ''}</span><span>${esc(next.client)}</span>${next.location ? `<span>${loc(next)}</span>` : ''}</div>
           <div class="acts">${waBtn(next, 'remind', 'Send reminder')}<button class="btn sm" data-open="${next.id}">Open</button></div></div>
-          <div class="cd" id="cd" data-at="${next.date}T${next.time || '00:00'}"></div></div>` : '<div class="empty"><b>Nothing booked ahead</b><button class="btn primary sm" data-add style="margin-top:10px">+ New booking</button></div>'}
+          <div class="cd" id="cd" data-at="${next.date}T${next.time || '00:00'}"></div></div>` : '<p class="allclear">Nothing booked ahead.</p>'}
         ${upcoming.length > 1 ? `<div class="mini">${upcoming.slice(1, 8).map(p => `<div class="mini-it" data-open="${p.id}" role="button" tabindex="0"><div><b>${esc(p.title)}</b><small>${esc(p.client)}${p.location && !/^https?:/.test(p.location) ? ' · ' + esc(p.location) : ''}</small></div><div class="r">${fmtDate(p.date)}<small>${p.date === t ? 'Today' : 'in ' + daysBetween(t, p.date) + ' d'}${p.time ? ' · ' + fmtTime(p.time) : ''}</small></div></div>`).join('')}</div>` : ''}
         ${upcoming.length > 8 ? `<a class="linkbtn" href="#projects" data-filter="active">All ${upcoming.length} upcoming →</a>` : ''}</section>
       <section class="panel" id="t-deliver">${deliverSection()}</section>`;
 
   $('#view').innerHTML = `
   <div class="vhead"><div><p class="eyebrow">${DAYS[now.getDay()]} ${now.getDate()} ${MONTHS[now.getMonth()]} ${now.getFullYear()}</p>
-    <h1>${greet}, <span class="a">${esc(setting('businessName').split(' ')[0])}</span></h1></div>
-    <button class="btn primary" data-add>+ New booking</button></div>
+    <h1>${greet}, <span class="a">${esc(setting('businessName').split(' ')[0])}</span></h1></div></div>
   <div class="kpis">
     <button class="kpi" data-jump="t-shoots"><small>Next shoot</small><b>${next ? (next.date === t ? 'Today' : next.date === addDays(t, 1) ? 'Tomorrow' : 'in ' + daysBetween(t, next.date) + ' d') : '—'}</b><em>${next ? esc(next.client) + (next.time ? ' · ' + fmtTime(next.time) : '') : 'nothing booked ahead'}</em></button>
     <button class="kpi" data-jump="t-shoots"><small>Shoots this week</small><b>${thisWeek}</b><em>${upcoming.length} booked ahead</em></button>
@@ -576,8 +686,7 @@ function renderProjects() {
   const cols = ui.showCancelled ? STATUSES : STATUSES.filter(s => s !== 'Cancelled');
   $('#view').innerHTML = `
   <div class="vhead"><div><p class="eyebrow">${db.projects.length} projects</p><h1>Pro<span class="o">jects</span></h1></div>
-    <div class="vacts"><div class="seg" role="group" aria-label="View">${['list', 'board'].map(v => `<button data-pview="${v}" aria-pressed="${(board ? 'board' : 'list') === v}">${v === 'list' ? 'List' : 'Board'}</button>`).join('')}</div>
-    <button class="btn primary" data-add>+ New booking</button></div></div>
+    <div class="vacts"><div class="seg" role="group" aria-label="View">${['list', 'board'].map(v => `<button data-pview="${v}" aria-pressed="${(board ? 'board' : 'list') === v}">${v === 'list' ? 'List' : 'Board'}</button>`).join('')}</div></div></div>
   <div class="filters">
     <input type="search" id="q" placeholder="Search client, project, phone, notes…" value="${esc(ui.q)}" aria-label="Search projects">
     ${ui.client ? `<button class="chip" aria-pressed="true" id="clearClient">${esc(ui.client)} ✕</button>` : ''}
@@ -600,8 +709,8 @@ function drawRows() {
 // One column per stage. Drag a card to another column, or use its button to move it one stage on.
 const NEXT = { Inquiry: ['Booked', 'Confirm booking'], Quoted: ['Booked', 'Client accepted'], Booked: ['Shot', 'Mark shot'], Shot: ['Editing', 'Start editing'], Editing: ['Delivered', 'Mark delivered'] };
 function kcard(p) {
-  const t = today(), [pay, payCls] = payState(p), its = itemsOf(p.id), done = its.filter(i => i.status === 'Delivered').length;
-  const late = its.filter(i => i.status !== 'Delivered' && i.due && i.due < t).length;
+  const t = today(), [pay, payCls] = payState(p), its = itemsOf(p.id), done = its.filter(i => !isOpen(i)).length;
+  const late = its.filter(i => isOpen(i) && i.due && i.due < t).length;
   const passed = p.date && p.date < t && ['Inquiry', 'Quoted', 'Booked'].includes(p.status), nx = NEXT[p.status];
   const dep = ['Inquiry', 'Quoted', 'Booked'].includes(p.status) && !p.marketing ? depositOf(p) : null;
   return `<div class="kcard" draggable="true" data-open="${p.id}" data-id="${p.id}" role="button" tabindex="0">
@@ -635,7 +744,7 @@ function drawBoard() {
     e.preventDefault(); bd.ondragend();
     const p = project(e.dataTransfer.getData('text/plain')), to = col.dataset.col;
     if (!p || p.status === to) return;
-    ui.keepScroll = true; patchProject(p.id, { status: to }); toast(`${p.code} → ${to}`);
+    setStatus(p.id, to);
   };
 }
 
@@ -648,7 +757,7 @@ function calendarSection() {
   const byDay = {};
   const add = (d, e) => { (byDay[d] = byDay[d] || []).push(e); };
   db.projects.filter(p => p.date && p.status !== 'Cancelled').forEach(p => add(p.date, { kind: p.marketing || !booked(p) ? 'free' : 'shoot', p, label: `${booked(p) ? '' : p.status === 'Quoted' ? 'Quote: ' : 'Inquiry: '}${p.time ? fmtTime(p.time).replace(':00', '') + ' ' : ''}${p.client}` }));
-  db.items.filter(i => i.due && i.status !== 'Delivered').forEach(i => { const p = project(i.projectId); if (booked(p)) add(i.due, { kind: 'due', p, label: `Due: ${itemLabel(i)}` }); });
+  db.items.filter(i => i.due && isOpen(i)).forEach(i => { const p = project(i.projectId); if (booked(p)) add(i.due, { kind: 'due', p, label: `Due: ${itemLabel(i)}` }); });
   let cells = '';
   for (let k = 0; k < 42; k++) {
     const d = new Date(start); d.setDate(start.getDate() + k);
@@ -674,13 +783,13 @@ function calendarSection() {
 
 function periodRange() {
   const t = today(), y = t.slice(0, 4);
-  if (ui.period === 'month') return [t.slice(0, 7) + '-01', '9999'];
-  if (ui.period === '3m') { const d = new Date(); d.setMonth(d.getMonth() - 2, 1); return [ymd(d), '9999']; }
+  if (ui.period === 'month') return [t.slice(0, 7) + '-01', monthEnd(t.slice(0, 7))];
+  if (ui.period === '3m') { const d = new Date(); d.setMonth(d.getMonth() - 2, 1); const from = ymd(d); return [from, addDays(from, Math.floor(daysBetween(from, t) / 7) * 7 + 6)]; }
   if (ui.period === 'year') return [y + '-01-01', y + '-12-31'];
   return ['0000', '9999'];
 }
-// Money in and out for a date range. Shoot income and shoot costs count on the shoot's date;
-// logged expenses on their own date; retainers on the months marked paid.
+// Money in and out for a date range: payments and team fees on the day they were paid, logged expenses on
+// their own date, a project's "other expenses" on the shoot date, retainers on the months marked paid.
 function moneyStats(from, to) {
   const inRange = d => d >= from && d <= to;
   const live = db.projects.filter(p => booked(p) && inRange(dayOf(p)));
@@ -688,7 +797,8 @@ function moneyStats(from, to) {
   const retPaid = db.retainers.flatMap(r => paidMonths(r).filter(m => m >= from.slice(0, 7) && m <= to.slice(0, 7)).map(() => r.fee));
   const retIn = retPaid.reduce((s, v) => s + v, 0);
   const ledger = db.expenses.filter(x => inRange(x.date));
-  const team = live.reduce((s, p) => s + crewCost(p.id), 0);
+  const crewPaid = db.crew.filter(c => c.paidOn && project(c.projectId) && inRange(c.paidOn.slice(0, 10)));
+  const team = crewPaid.reduce((s, c) => s + c.fee, 0);
   const other = live.reduce((s, p) => s + p.expenses, 0);
   const logged = ledger.reduce((s, x) => s + x.amount, 0);
   // Booked: the value of shoots dated in the period. Received: money that actually came in during it.
@@ -697,7 +807,7 @@ function moneyStats(from, to) {
   const pays = db.projects.flatMap(p => paysOf(p).filter(x => inRange(x.d)));
   const received = pays.reduce((s, x) => s + x.a, 0) + retIn;
   const spent = team + other + logged;
-  return { live, paidP, retPaid, retIn, ledger, team, other, logged, revenue, collected, received, payCount: pays.length, spent, profit: received - spent };
+  return { live, paidP, retPaid, retIn, ledger, crewPaid, team, other, logged, revenue, collected, received, payCount: pays.length, spent, profit: received - spent };
 }
 const monthEnd = mk => ymd(new Date(+mk.slice(0, 4), +mk.slice(5), 0));
 function barList(rows, empty, fmt = money) {
@@ -809,7 +919,7 @@ function chartsBody() {
   const stages = ['Inquiry', 'Quoted', 'Booked', 'Shot', 'Editing'].map(sg => ({ k: sg, v: db.projects.filter(p => p.status === sg).length }))
     .concat([{ k: 'Delivered', v: db.projects.filter(p => p.status === 'Delivered' && inRange(p.date)).length, sub: per }]);
   const its = db.items.filter(i => live.some(p => p.id === i.projectId));
-  const lateN = its.filter(i => i.status !== 'Delivered' && i.due && i.due < t).length;
+  const lateN = its.filter(i => isOpen(i) && i.due && i.due < t).length;
   const byItem = {}; its.forEach(i => { const k = i.type || i.title || 'Other'; byItem[k] = byItem[k] || { n: 0, q: 0 }; byItem[k].n++; byItem[k].q += i.qty; });
   const done = live.filter(p => p.status === 'Delivered'), posted = done.filter(p => p.posted).length;
   const free = live.filter(p => p.marketing), freePosted = free.filter(p => p.posted).length;
@@ -847,7 +957,7 @@ function chartsBody() {
   ${panel('New and returning clients', `${per} · by ${bucketUnit(bks).toLowerCase()}`, columnChart(slice, [{ k: 'fresh', name: 'New', color: 'var(--accent)' }, { k: 'back', name: 'Came back', color: GRAY }], { stack: true, label: 'New and returning clients', h: 200 }))}
   <h2 class="chart-h">Deliveries &amp; posting</h2>
   <div class="cols2">
-    ${panel('Deliverables', `for shoots ${per.toLowerCase()}${lateN ? ` · <span class="warn-t">${lateN} late</span>` : ''}`, stackBar(ITEM_STATUSES.slice().reverse().map(sg => ({ name: sg, v: its.filter(i => i.status === sg).length, c: { Delivered: 'var(--ok)', Editing: 'var(--warn)', Pending: GRAY }[sg] })), 'Nothing listed to deliver for shoots in this period'))}
+    ${panel('Deliverables', `for shoots ${per.toLowerCase()}${lateN ? ` · <span class="warn-t">${lateN} late</span>` : ''}`, stackBar(ITEM_STATUSES.slice().reverse().map(sg => ({ name: sg, v: its.filter(i => (isOpen(i) ? i.status : 'Delivered') === sg).length, c: { Delivered: 'var(--ok)', Editing: 'var(--warn)', Pending: GRAY }[sg] })), 'Nothing listed to deliver for shoots in this period'))}
     ${panel('What you deliver most', per, barList(Object.entries(byItem).sort((a, b) => b[1].n - a[1].n).slice(0, 7).map(([k, o]) => ({ k, v: o.n, sub: `${o.q.toLocaleString('en-US')} in total` })), 'Nothing listed to deliver for shoots in this period', nf))}
   </div>
   <div class="cols2">
@@ -860,7 +970,7 @@ function moneyReport() {
   const st = moneyStats(from, to);
   const pct = (a, b) => (b ? Math.round(a / b * 100) : 0);
   const owed = db.projects.filter(p => booked(p) && !p.marketing && balance(p) > 0).sort((a, b) => balance(b) - balance(a));
-  const owedTotal = owed.reduce((s, p) => s + balance(p), 0) + db.retainers.filter(retDue).reduce((s, r) => s + r.fee, 0);
+  const owedTotal = owed.reduce((s, p) => s + balance(p), 0) + db.retainers.filter(retDue).reduce((s, r) => s + retOwed(r), 0);
 
   // Revenue and spending as columns, profit as a line, on one axis, sliced to fit the period.
   const series = periodBuckets().map(b => { const m = moneyStats(b.from, b.to); return { ...b, v: { rev: m.received, exp: m.spent, prof: m.profit } }; });
@@ -884,7 +994,7 @@ function moneyReport() {
   if (st.retIn) types.push({ k: 'Social retainers', v: st.retIn, sub: `${st.retPaid.length} paid month${st.retPaid.length === 1 ? '' : 's'}` });
   types.sort((a, b) => b.v - a.v);
   const people = {};
-  st.live.forEach(p => crewOf(p.id).forEach(c => { const key = c.name || c.role; people[key] = people[key] || { v: 0, n: 0, roles: new Set() }; people[key].v += c.fee; people[key].n++; people[key].roles.add(c.role); }));
+  st.crewPaid.forEach(c => { const key = c.name || c.role; people[key] = people[key] || { v: 0, n: 0, roles: new Set() }; people[key].v += c.fee; people[key].n++; people[key].roles.add(c.role); });
   const avg = st.paidP.length ? st.paidP.reduce((s, p) => s + net(p), 0) / st.paidP.length : 0;
   const per = PERIODS;
   ui.moneySeries = series;
@@ -893,7 +1003,7 @@ function moneyReport() {
     <div class="kpi"><small>Received</small><b>${money(st.received)}</b><em>money that came in · booked ${money(st.revenue)}</em></div>
     <div class="kpi"><small>Spent</small><b>${money(st.spent)}</b><em>team ${money(st.team)} · other ${money(st.spent - st.team)}</em></div>
     <div class="kpi"><small>Profit</small><b class="acc">${money(st.profit)}</b><em>received minus spent · ${pct(st.profit, st.received)}%</em></div>
-    <button class="kpi" data-jump="m-collect"><small>Still to collect</small><b>${money(owedTotal)}</b><em>${owed.length} client${owed.length === 1 ? '' : 's'} owe you</em></button>
+    <button class="kpi" data-jump="m-collect"><small>Still to collect</small><b>${money(owedTotal)}</b><em>${(n => `${n} client${n === 1 ? '' : 's'} · ${owed.length} project${owed.length === 1 ? '' : 's'}`)(new Set(owed.map(clientKey)).size)}</em></button>
   </div>
   <section class="panel" id="m-collect">${collectPanel()}</section>
   <section class="panel"><div class="ph"><h2>Received, spent &amp; profit</h2><small>${per[ui.period]} · by ${unit.toLowerCase()}</small></div>${svg}
@@ -943,13 +1053,44 @@ function expensesBody() {
   <div class="cols">
     <section class="panel"><div class="ph"><h2>Expenses</h2><small>${PERIODS[ui.period]}</small></div>
       ${rows.length ? expenseList(rows) : '<div class="empty"><b>No expenses logged</b>Rentals, AI tools, editing, travel, subscriptions… add them with “+ Add expense”.</div>'}</section>
-    <section class="panel"><div class="ph"><h2>By category</h2><small>${money(st.logged)}</small></div>
-      ${barList(Object.entries(cats).sort((a, b) => b[1].v - a[1].v).map(([c, o]) => ({ k: c, v: o.v, sub: `${o.n} expense${o.n === 1 ? '' : 's'}` })), 'Nothing in this period')}</section>
+    <div class="stack">    <section class="panel"><div class="ph"><h2>By category</h2><small>${money(st.logged)}</small></div>
+      ${barList(Object.entries(cats).sort((a, b) => b[1].v - a[1].v).map(([c, o]) => ({ k: c, v: o.v, sub: `${o.n} expense${o.n === 1 ? '' : 's'}` })), 'Nothing in this period')}</section>${repeatPanel()}</div>
   </div>`];
 }
 function exportMoneyCsv() {
   const rows = [[bucketUnit(ui.moneySeries || []), 'Received', 'Spent', 'Profit']].concat((ui.moneySeries || []).map(s => [`"${s.title}"`, s.v.rev, s.v.exp, s.v.prof]));
   download(`studio-money-${today()}.csv`, '﻿' + rows.map(r => r.join(',')).join('\n'), 'text/csv');
+}
+
+// Expenses that repeat every month (subscriptions, rent), kept in Settings as JSON under "repeats".
+// `last` is the newest month already added, so deleting one month's expense doesn't bring it back.
+const repeats = () => { const r = db.settings.find(x => x.id === 'repeats'); try { return r ? JSON.parse(r.value || '[]') : []; } catch (e) { return []; } };
+function saveSetting(id, value) {
+  const row = { id, value }, i = db.settings.findIndex(x => x.id === id);
+  if (i === -1) db.settings.push(row); else db.settings[i] = row;
+  saveLocal(); push({ action: 'upsert', table: 'settings', rows: [row] });
+}
+function addRepeats() {
+  const rs = repeats(), rows = [];
+  rs.forEach(r => {
+    for (let mk = addMonths(r.last + '-01', 1).slice(0, 7); mk <= thisMonth(); mk = addMonths(mk + '-01', 1).slice(0, 7)) {
+      const end = monthEnd(mk), day = `${mk}-${pad(r.day)}`, date = day < end ? day : end;
+      if (date > today()) break;
+      // The same id on every device, so two phones never add it twice.
+      rows.push(normX({ id: `rep-${r.id}-${mk}`, date, category: r.category, amount: r.amount, note: r.note })); r.last = mk;
+    }
+  });
+  if (!rows.length) return;
+  const ids = rows.map(x => x.id);
+  db.expenses = rows.concat(db.expenses.filter(x => !ids.includes(x.id)));
+  push({ action: 'upsert', table: 'expenses', rows });
+  saveSetting('repeats', JSON.stringify(rs));
+}
+function repeatPanel() {
+  const rs = repeats(); if (!rs.length) return '';
+  return `<section class="panel"><div class="ph"><h2>Every month</h2><small>${money(rs.reduce((a, r) => a + num(r.amount), 0))} a month</small></div>
+    <div class="mini">${rs.map(r => `<div class="mini-it flat"><div><b>${esc(r.note || r.category)} · ${money(r.amount)}</b><small>${esc(r.category)} · on day ${r.day}</small></div><div class="r"><button type="button" class="btn sm ghost" data-rep-stop="${esc(r.id)}">Stop</button></div></div>`).join('')}</div>
+    <p class="fine">Added by itself on its day. Stopping one keeps what was already logged.</p></section>`;
 }
 
 // Log or edit an expense. Works on top of an open project too, and only closes itself.
@@ -967,6 +1108,7 @@ function openExpense(id, preset, after) {
       <label class="field"><span>For a project (optional)</span><select id="x-project"><option value="">General business expense</option>${projects.map(p => `<option value="${p.id}" ${p.id === x.projectId ? 'selected' : ''}>${esc(p.title || p.client)}${p.date ? ' · ' + fmtDate(p.date) : ''}</option>`).join('')}</select></label>
     </div>
     <label class="field"><span>What was it</span><input id="x-note" value="${esc(x.note)}" placeholder="e.g. Lens rental, Midjourney, editor for reel"></label>
+    ${id ? '' : '<label class="check"><input type="checkbox" id="x-repeat"> Repeats every month (subscription, rent…)</label>'}
     <div class="modal-acts">${id ? '<button type="button" class="btn sm danger" id="xDel" style="margin-right:auto">Delete</button>' : ''}<button type="button" class="btn ghost" data-xclose>Cancel</button><button type="submit" class="btn primary">${id ? 'Save' : 'Add expense'}</button></div>
   </form>`;
   const drawerOpen = !$('#drawer').hidden;
@@ -978,7 +1120,13 @@ function openExpense(id, preset, after) {
     e.preventDefault();
     const out = normX({ ...x, amount: $('#x-amount').value, date: $('#x-date').value, category: $('#x-category').value, projectId: $('#x-project').value, note: $('#x-note').value.trim() });
     if (!out.amount) { $('#x-amount').focus(); return; }
-    saveRow('expenses', out); close(); if (after) after(); else render(); toast(`${money(out.amount)} · ${out.category} saved`);
+    const again = $('#x-repeat') && $('#x-repeat').checked;
+    saveRow('expenses', out);
+    if (again) {
+      saveSetting('repeats', JSON.stringify(repeats().concat({ id: uid(), category: out.category, amount: out.amount, note: out.note, day: +out.date.slice(8), last: out.date.slice(0, 7) })));
+      addRepeats();
+    }
+    close(); if (after) after(); else render(); toast(`${money(out.amount)} · ${out.category} saved`);
   };
   const del = $('#xDel');
   if (del) del.onclick = () => {
@@ -997,8 +1145,8 @@ function clientInfo(p) {
 }
 function saveClientInfo(p, info) {
   const key = clientKey(p); if (!key) return;
-  const old = clientInfo(p), next = { trn: String(info.trn || '').trim(), address: String(info.address || '').trim() };
-  if ((old.trn || '') === next.trn && (old.address || '') === next.address) return;
+  const old = clientInfo(p), next = { trn: String(info.trn || '').trim(), address: String(info.address || '').trim(), ...(info.ping || old.ping ? { ping: info.ping || old.ping } : {}) };
+  if ((old.trn || '') === next.trn && (old.address || '') === next.address && (old.ping || '') === (next.ping || '')) return;
   const row = { id: 'client:' + key, value: JSON.stringify(next) };
   const i = db.settings.findIndex(x => x.id === row.id); if (i === -1) db.settings.push(row); else db.settings[i] = row;
   saveLocal(); push({ action: 'upsert', table: 'settings', rows: [row] });
@@ -1041,7 +1189,7 @@ function openClient(key) {
   const c = map.get(key) || [...map.values()].find(x => x.name === key);
   if (!c) return;
   const ids = c.projects.map(p => p.id);
-  const open = db.items.filter(i => ids.includes(i.projectId) && i.status !== 'Delivered');
+  const open = db.items.filter(i => ids.includes(i.projectId) && isOpen(i));
   const docs = db.docs.filter(d => ids.includes(d.projectId)).sort((a, b) => b.created.localeCompare(a.created));
   const wa = waNumber(c.phone), ig = c.instagram.replace(/^@/, '').replace(/^https?:\/\/(www\.)?instagram\.com\//, '').replace(/\/.*$/, '');
   const projs = [...c.projects].reverse();
@@ -1064,6 +1212,7 @@ function openClient(key) {
     </section>
     <section class="dr-sec"><h3>Money</h3>
       <div class="cl-stats"><div><small>Total work</small><b>${money(c.value)}</b></div><div><small>Paid you</small><b>${money(c.paid)}</b></div><div><small>Still owes</small><b class="${c.owed ? 'bad' : ''}">${money(c.owed)}</b></div></div>
+      ${owedBy(c.key).length ? `<div class="wa-menu">${waStatement(c.key)}<button type="button" class="btn sm" data-statement="${esc(c.key)}">Statement PDF</button></div>` : ''}
     </section>
     <section class="dr-sec"><h3>Projects</h3>
       <div class="mini">${projs.map(p => `<div class="mini-it" data-open="${p.id}" role="button" tabindex="0"><div><b>${esc(p.title || p.type)}</b><small>${esc(p.code)} · ${p.date ? fmtDate(p.date) : 'no date'} · ${esc(p.type)}${p.marketing ? ' · free shoot' : ''}</small></div>
@@ -1082,7 +1231,7 @@ function openClient(key) {
 function deliverGroups() {
   const t = today();
   return db.projects.filter(booked).map(p => {
-    const its = itemsOf(p.id), open = its.filter(i => i.status !== 'Delivered');
+    const its = itemsOf(p.id), open = its.filter(isOpen);
     const shotOrEditing = ['Shot', 'Editing'].includes(p.status);
     return {
       p, its, open, late: open.filter(i => i.due && i.due < t).length,
@@ -1117,18 +1266,19 @@ function deliverSection() {
   return `<div class="ph"><h2>Deliveries</h2><small>${open.length} left for ${groups.filter(g => g.open.length).length} project${groups.filter(g => g.open.length).length === 1 ? '' : 's'}</small></div>
   <div class="chips" role="group" aria-label="Filter">${Object.keys(labels).map(k => `<button class="chip" data-dfilter="${k}" aria-pressed="${f === k}">${labels[k]}<span class="n">${counts[k]}</span></button>`).join('')}
     <button class="chip" data-dshowdone aria-pressed="${!!ui.dShowDone}">Show delivered</button></div>
-  ${shown.length ? `<div class="dl-groups">${shown.map(({ p, its, open: left, show, allDone, empty }) => {
-    const done = its.length - left.length;
-    return `<div class="dl-group">
-      <div class="dl-head" data-open="${p.id}" data-ptab="items" role="button" tabindex="0"><div><b>${esc(p.title || p.client)}</b><small>${esc(p.client)} · ${p.date ? 'shot ' + fmtDate(p.date) : 'no shoot date'} · ${p.status}</small></div>
-        ${its.length ? `<div class="dl-prog"><span>${done} of ${its.length} delivered</span><div class="track"><i style="width:${(done / its.length * 100).toFixed(0)}%"></i></div></div>` : ''}</div>
+  ${shown.length ? `<div class="dl-groups">${(ui.dAll ? shown : shown.slice(0, 6)).map(({ p, its, open: left, show, late, next, allDone, empty }) => {
+    const done = its.length - left.length, what = allDone ? '<span class="tag t-ok">All done</span>' : empty ? '<span class="tag t-mute">Nothing listed</span>'
+      : late ? `<span class="tag t-bad">${daysBetween(next, t)} days late</span>` : next ? `<span class="tag ${next <= week ? 't-warn' : 't-mute'}">${next === t ? 'today' : fmtDate(next)}</span>` : '<span class="tag t-mute">No date</span>';
+    return `<details class="dl-group" data-keep="dl:${p.id}" ${ui.open.has('dl:' + p.id) ? 'open' : ''}>
+      <summary class="dl-head"><div><b>${esc(p.title || p.client)}</b><small>${its.length ? `${done}/${its.length} · ` : ''}${esc(leftSummary(p.id) || p.client)}</small></div>${what}</summary>
+      <div class="dl-sub"><small>${esc(p.client)} · ${p.date ? 'shot ' + fmtDate(p.date) : 'no shoot date'} · ${p.status}</small><button type="button" class="linkbtn" data-open="${p.id}" data-ptab="items">Open project ›</button></div>
       ${show.length ? `<div class="dl-list">${show.map(deliverItem).join('')}</div>` : ''}
       ${allDone ? `<div class="dl-done">Everything is delivered. <button class="btn sm" data-status="${p.id}" data-to="Delivered">Close project as Delivered</button>${waBtn(p, 'ready', 'Send “files ready”')}</div>` : ''}
       ${empty ? '<p class="fine">Nothing listed yet. Add what you owe this client so nothing is forgotten.</p>' : ''}
       ${f === 'all' || empty ? `<form class="dl-add" data-add-item="${p.id}" autocomplete="off"><select name="type" aria-label="Type">${typeOpts}</select>
         <input name="title" placeholder="Add something to deliver…" aria-label="What to deliver"><input name="qty" type="number" inputmode="numeric" min="1" value="1" aria-label="How many">
         <button class="btn sm" type="submit">Add</button></form>` : ''}
-    </div>`; }).join('')}</div>`
+    </details>`; }).join('')}</div>${shown.length > 6 ? `<button type="button" class="linkbtn" data-dall>${ui.dAll ? 'Show less' : `Show all ${shown.length} projects`}</button>` : ''}`
     : `<p class="allclear">${f === 'soon' ? 'Nothing late or due this week.' : f === 'nodate' ? 'Every deliverable has a date.' : 'Nothing is waiting to be delivered. Well done.'}</p>`}`;
 }
 
@@ -1174,15 +1324,15 @@ function renderRetainers() {
   <div class="kpis">
     <div class="kpi"><small>Active</small><b>${act.length}</b><em>${db.retainers.length - act.length} paused or ended</em></div>
     <div class="kpi"><small>Monthly income</small><b class="acc">${money(act.reduce((s, r) => s + r.fee, 0))}</b><em>from active retainers</em></div>
-    <div class="kpi"><small>${MONTHS[+mk.slice(5) - 1]} received</small><b>${money(retIncome(mk))}</b><em>${act.filter(retDue).length} still to pay this month</em></div>
+    <div class="kpi"><small>${MONTHS[+mk.slice(5) - 1]} received</small><b>${money(retIncome(mk))}</b><em>${act.filter(retDue).length} with months unpaid</em></div>
     <div class="kpi"><small>Ad budget managed</small><b>${money(act.reduce((s, r) => s + r.adBudget, 0))}</b><em>per month</em></div>
   </div>
   ${rs.length ? `<div class="rows">${rs.map(r => {
-    const paid = paidMonths(r).includes(mk);
+    const ms = retMissing(r), paid = !ms.length;
     return `<div class="row ret ${r.status !== 'Active' ? 'cancelled' : ''}" data-ret-open="${r.id}" role="button" tabindex="0">
       <div class="main"><strong>${esc(r.client)}${r.brand ? ' · ' + esc(r.brand) : ''}</strong>
         <small>${esc(r.platforms)}${plan(r) ? ' · ' + plan(r) : ''}${r.nextReport ? ' · report ' + fmtDate(r.nextReport) : ''}${r.renewal ? ' · renews ' + fmtDate(r.renewal) : ''}</small></div>
-      <div class="acts">${r.status === 'Active' ? (paid ? `<span class="tag t-ok">${MONTHS[+mk.slice(5) - 1]} paid</span>` : `${waRetBtn(r)}<button class="btn sm" data-ret-month="${r.id}" data-m="${mk}">Mark ${MONTHS[+mk.slice(5) - 1]} paid</button>`) : `<span class="tag t-mute">${r.status}</span>`}</div>
+      <div class="acts">${r.status === 'Active' ? (paid ? `<span class="tag t-ok">${MONTHS[+mk.slice(5) - 1]} paid</span>` : `${waRetBtn(r)}<button class="btn sm" data-ret-month="${r.id}" data-m="${ms[0]}">Mark ${monthList(ms.slice(0, 1))} paid</button>`) : `<span class="tag t-mute">${r.status}</span>`}</div>
       <div class="money"><b>${money(r.fee)}</b><span class="code">per month</span></div>
     </div>`; }).join('')}</div>`
     : '<div class="empty"><b>No retainers yet</b>Add clients you manage social media for every month. You can track their monthly fee, content plan, reports and renewals.</div>'}`;
@@ -1193,8 +1343,8 @@ function openRetainer(id) {
   const r = isNew ? normR({ id: uid(), start: today(), nextReport: addMonths(today(), 1) }) : { ...db.retainers.find(x => x.id === id) };
   if (!r.id) return;
   const f = (k, label, type = 'text', ph = '') => `<label class="field"><span>${label}</span><input id="r-${k}" type="${type}" ${type === 'number' ? 'inputmode="decimal" min="0"' : ''} value="${esc(type === 'number' ? r[k] || '' : r[k])}" placeholder="${esc(ph)}"></label>`;
-  // Last 6 months plus next month, newest first, so you can tick what was paid.
-  const months = []; for (let k = 1; k >= -6; k--) months.push(addMonths(thisMonth() + '-01', k).slice(0, 7));
+  // Last 12 months plus next month, newest first, so you can tick what was paid.
+  const months = []; for (let k = 1; k >= -11; k--) months.push(addMonths(thisMonth() + '-01', k).slice(0, 7));
   let paid = paidMonths(r);
   const dr = $('#drawer');
   dr.innerHTML = `
@@ -1223,6 +1373,8 @@ function openRetainer(id) {
   drawMonths();
   $('#rMonths').onclick = e => { const b = e.target.closest('[data-rm-month]'); if (!b) return; const m = b.dataset.rmMonth; paid = paid.includes(m) ? paid.filter(x => x !== m) : paid.concat(m).sort(); drawMonths(); };
   const v = k => $('#r-' + k).value.trim();
+  const state = () => formText('#rForm') + paid.join(), clean = state();
+  ui.guard = { at: '#drawer', dirty: () => state() !== clean, save: () => $('#rSave').click() };
   $('#rSave').onclick = () => {
     if (!v('client')) { $('#r-client').focus(); toast('Add the client name first', true); return; }
     const out = normR({ ...r, client: v('client'), brand: v('brand'), phone: v('phone'), instagram: v('instagram'), platforms: v('platforms'),
@@ -1238,11 +1390,24 @@ function openRetainer(id) {
   };
 }
 
+// Portfolio: every delivered shoot, and whether it went on your page yet.
+function renderPortfolio() {
+  const all = db.projects.filter(p => p.status === 'Delivered').sort((a, b) => dayOf(b).localeCompare(dayOf(a)));
+  const F = { todo: p => !p.posted && !p.noPost, posted: p => p.posted, skip: p => p.noPost && !p.posted };
+  const labels = { todo: 'To post', posted: 'Posted', skip: 'Not for my page' }, f = F[ui.pfilter] ? ui.pfilter : 'todo';
+  const rows = all.filter(F[f]), done = all.filter(F.posted).length;
+  $('#view').innerHTML = `
+  <div class="vhead"><div><p class="eyebrow">${done} of ${all.length} delivered shoots posted</p><h1>Port<span class="o">folio</span></h1></div></div>
+  <div class="chips" role="group" aria-label="Filter">${Object.keys(labels).map(k => `<button class="chip" data-pfilter="${k}" aria-pressed="${f === k}">${labels[k]}<span class="n">${all.filter(F[k]).length}</span></button>`).join('')}</div>
+  <section class="panel">${rows.length ? `<div class="mini">${rows.map(p => `<div class="mini-it doc-it" data-open="${p.id}" role="button" tabindex="0"><div><b>${esc(p.title)}</b><small>${esc(p.type)} · ${p.date ? fmtDate(p.date) : 'no date'}${p.marketing ? ' · free shoot' : ''}</small></div>
+    <div class="r">${/^https?:/.test(p.drive) ? `<a class="btn sm ghost" href="${esc(p.drive)}" target="_blank" rel="noopener" data-stop>Files ↗</a>` : ''}${f === 'todo' ? `<button type="button" class="btn sm" data-pf="${p.id}" data-to="posted">Posted</button><button type="button" class="btn sm ghost" data-pf="${p.id}" data-to="skip">Not for my page</button>` : `<button type="button" class="btn sm ghost" data-pf="${p.id}" data-to="todo">Back to To post</button>`}</div></div>`).join('')}</div>`
+    : `<p class="allclear">${f === 'todo' ? 'Everything delivered is on your page.' : 'Nothing here yet.'}</p>`}</section>`;
+}
 function openMore() {
   const m = $('#modal');
   const link = (v, ic, label, sub) => `<a class="more-it" href="#${v}" data-more-go="${v}">${icon(ic)}<span><b>${label}</b><small>${sub}</small></span></a>`;
   m.innerHTML = `<div class="modal-card"><div class="ph" style="margin:0"><h2 id="modalTitle">More</h2><button type="button" class="x" data-close aria-label="Close">✕</button></div>
-    <nav class="more">${link('retainers', 'repeat', 'Retainers', 'Monthly social media clients')}${link('settings', 'gear', 'Settings', 'Invoice details, lists, backup')}</nav>
+    <nav class="more">${link('portfolio', 'camera', 'Portfolio', 'What to post on your page')}${link('retainers', 'repeat', 'Retainers', 'Monthly social media clients')}${link('settings', 'gear', 'Settings', 'Invoice details, lists, backup')}</nav>
     <p class="fine">Invoices &amp; quotes, expenses and your team are under Money.</p></div>`;
   showLayer(m);
 }
@@ -1253,9 +1418,10 @@ function renderSettings() {
   <div class="vhead"><div><p class="eyebrow">Studio setup</p><h1>Set<span class="o">tings</span></h1></div></div>
   <div class="set-grid">
     <section class="panel stack"><h2>Connection</h2>
-      <dl class="kv"><dt>Sheet link</dt><dd>${esc(cfg.url.replace(/(macros\/s\/.{6}).+(.{6}\/exec)/, '$1…$2'))}</dd><dt>Last sync</dt><dd>${lastSync ? new Date(lastSync).toLocaleString() : 'Never'}</dd><dt>Waiting to save</dt><dd>${queue.length}</dd><dt>Discounts</dt><dd>${canDiscount() ? 'Ready' : '<span class="warn-t">Update the Apps Script</span>'}</dd><dt>Shoot length</dt><dd>${hasCol('hours') ? 'Ready' : '<span class="warn-t">Update the Apps Script</span>'}</dd></dl>
+      <dl class="kv"><dt>Sheet link</dt><dd>${esc(cfg.url.replace(/(macros\/s\/.{6}).+(.{6}\/exec)/, '$1…$2'))}</dd><dt>Last sync</dt><dd>${lastSync ? new Date(lastSync).toLocaleString() : 'Never'}</dd><dt>Waiting to save</dt><dd>${queue.length}${parked.length ? ` · <span class="warn-t">${parked.length} refused, press Sync now to try again</span>` : ''}</dd><dt>Weekly backup</dt><dd>${(b => (b === null ? '<span class="warn-t">Update the Apps Script</span>' : b ? 'Last one ' + fmtDate(b.slice(0, 10)) : 'Starts with the next sync'))(store.get(APP + '.backup', null))}</dd><dt>Discounts</dt><dd>${canDiscount() ? 'Ready' : '<span class="warn-t">Update the Apps Script</span>'}</dd><dt>Shoot length</dt><dd>${hasCol('hours') ? 'Ready' : '<span class="warn-t">Update the Apps Script</span>'}</dd></dl>
       ${canDiscount() && hasCol('hours') ? '' : `<p class="fine">To save discounts and shoot lengths, the Sheet needs new columns. In the Sheet: Extensions → Apps Script, replace the code with the new <a class="linkbtn" href="https://github.com/ronysaad007/rony-studio/blob/main/apps-script/Code.gs" target="_blank" rel="noopener">Code.gs</a>, Save, then Deploy → Manage deployments → ✏️ → Version: New version → Deploy. Then press Sync now.</p>`}
-      <div class="modal-acts" style="justify-content:flex-start"><button class="btn sm" id="sSync">Sync now</button><button class="btn sm danger" id="sOut">Disconnect this device</button></div>
+      <div class="modal-acts" style="justify-content:flex-start"><button class="btn sm" id="sSync">Sync now</button>${store.get(APP + '.backup', null) === null ? '' : '<button class="btn sm" id="sBackup">Back up now</button>'}<button class="btn sm danger" id="sOut">Disconnect this device</button></div>
+      ${store.get(APP + '.backup', null) === null ? '' : '<p class="fine">Once a week the Sheet copies itself to a file in your Google Drive called “Studio backup”. The last 8 are kept.</p>'}
       <p class="fine">Edit anything straight in the Google Sheet too. Press Sync to pull those changes in.</p></section>
     <section class="panel stack"><h2>Invoice & quotation details</h2>
       ${f('businessName', 'Business name')}${f('tagline', 'Tagline')}
@@ -1299,7 +1465,10 @@ function renderSettings() {
   drawPkgs();
   $('#pkgAdd').onclick = () => { pkgs = readPkgs().concat({ id: uid(), name: '', type: list('types')[0] || '', price: 0, items: '' }); drawPkgs(); $$('#pkgList [data-f=name]').pop().focus(); };
   $('#pkgList').onclick = e => { const b = e.target.closest('[data-pkg-del]'); if (b) { pkgs = readPkgs().filter(k => k.id !== b.dataset.pkgDel); drawPkgs(); } };
+  ui.setDirty = false;
+  $('#view').oninput = () => { if (ui.view === 'settings') ui.setDirty = true; };
   $('#sSave').onclick = () => {
+    ui.setDirty = false;
     const rows = Object.keys(DEFAULTS).map(k => ({ id: k, value: $('#s-' + k) ? $('#s-' + k).value.trim() : setting(k) }))
       .concat($$('[data-tpl]').map(el => ({ id: 'tpl:' + el.dataset.tpl, value: el.value.trim() })))
       .concat([{ id: 'packages', value: JSON.stringify(readPkgs().filter(k => k.name)) }]);
@@ -1307,10 +1476,11 @@ function renderSettings() {
     saveLocal(); push({ action: 'upsert', table: 'settings', rows }); toast('Settings saved');
   };
   $('#sSync').onclick = () => pull();
+  if ($('#sBackup')) $('#sBackup').onclick = async e => { const b = e.currentTarget; b.disabled = true; toast('Backing up…'); const ok = await backupIfDue(true); toast(ok ? 'Backup saved in your Google Drive' : 'The backup did not work. Try again in a minute.', !ok); if (ok && !ui.setDirty) { ui.keepScroll = true; render(); } b.disabled = false; };
   $('#sOut').onclick = e => {
     const b = e.currentTarget;
-    if (!b.classList.contains('arm')) { b.classList.add('arm'); b.textContent = 'Tap again to disconnect'; return; }
-    store.del(CFG_KEY); store.del(CACHE_KEY); store.del(QUEUE_KEY); location.hash = ''; location.reload();
+    if (!b.classList.contains('arm')) { b.classList.add('arm'); const n = queue.length + parked.length; b.textContent = n ? `${n} unsaved change${n === 1 ? '' : 's'} will be lost. Tap again` : 'Tap again to disconnect'; return; }
+    store.del(PARK_KEY); store.del(CFG_KEY); store.del(CACHE_KEY); store.del(QUEUE_KEY); location.hash = ''; location.reload();
   };
   $('#sImport').onchange = e => importOld(e.target.files[0]);
   $('#sCsv').onclick = exportCsv;
@@ -1477,11 +1647,13 @@ function openProject(id, preset, tab, then) {
     if (isNew && k && !val('title')) out.title = `${k.name} – ${out.client}`;
     if (isNew && $('#f-tpl').checked && !items.length) items = k ? parseItems(k.items, val('date'), out.id) : tplItems($('#f-type').value, val('date'), out.id);
     const its = items.filter(i => i.title.trim()).map(i => normI({ ...i, projectId: out.id, title: i.title.trim(), notes: String(i.notes || '').trim() }));
+    // Marking the project Delivered ticks off everything in it.
+    if (out.status === 'Delivered' && p.status !== 'Delivered') its.forEach(i => { i.status = 'Delivered'; });
     const team = crew.filter(c => c.name.trim() || num(c.fee)).map(c => normC({ ...c, projectId: out.id, name: c.name.trim() }));
     saveProject(out, its, team);
     saveClientInfo(out, { trn: val('trn'), address: $('#f-caddr').value });
     if (close && isNew && out.status === 'Quoted') { closeLayers(); render(); openProject(out.id, null, 'docs', 'quote'); }
-    else if (close) { closeLayers(); render(); toast(isNew ? (out.status === 'Inquiry' ? 'Inquiry added' : 'Booking added') : 'Saved'); } else { Object.assign(p, out); pays = out.payments; paysPaid = out.paid; ui.keepScroll = true; render(); drawMoney(); }
+    else if (close) { closeLayers(); render(); toast(isNew ? (out.status === 'Inquiry' ? 'Inquiry added' : 'Booking added') : 'Saved'); } else { Object.assign(p, out); pays = out.payments; paysPaid = out.paid; items = itemsOf(p.id).map(i => ({ ...i })); crew = crewOf(p.id).map(c => ({ ...c })); drawItems(); drawCrew(); ui.keepScroll = true; render(); drawMoney(); clean = state(); }
     return true;
   };
   // The usual deliverables for the chosen type: ticked on a new booking, a one-tap add on an existing one.
@@ -1536,6 +1708,9 @@ function openProject(id, preset, tab, then) {
   $('#items').addEventListener('click', e => { const rm = e.target.closest('[data-rm]'); if (rm) { items.splice(+rm.dataset.rm, 1); drawItems(); drawTpl(); } });
   $('#itAdd').onclick = () => { items.push({ id: uid(), projectId: p.id, type: list('itemTypes')[0] || '', qty: 1, title: '', status: 'Pending', due: '', notes: '' }); drawItems(); $$('#items .item input[data-k=title]').pop().focus(); };
   $('#pSave').onclick = () => save(true);
+  const state = () => formText('#pForm') + JSON.stringify([items, crew, pays]);
+  let clean = preset && preset._typed ? '' : state();
+  ui.guard = { at: '#drawer', dirty: () => state() !== clean, save: () => save(true) };
   if (isNew) return;
   $('#payAdd').onclick = () => {
     const a = num($('#payAmt').value), d = $('#payDate').value || today(); if (!a) return;
@@ -1584,6 +1759,7 @@ function openQuickAdd(date) {
   const drawKind = () => { $$('[data-kind]', m).forEach(b => b.setAttribute('aria-pressed', b.dataset.kind === kind)); $('#qGo').textContent = KIND[kind][0]; $('#q-kindTxt').textContent = KIND[kind][1]; };
   $$('[data-kind]', m).forEach(b => { b.onclick = () => { kind = b.dataset.kind; drawKind(); }; });
   drawKind();
+  ui.guard = { at: '#qForm', dirty: () => !!$('#q-client').value.trim(), save: () => $('#qForm').requestSubmit() };
   const qpkg = () => $('#q-pkg') && pkgOf($('#q-pkg').value);
   const drawTpl = () => { const k = qpkg(), t = k ? pkgSummary(k) : tplSummary($('#q-type').value); $('#q-tplTxt').textContent = `${k ? 'Add what ' + k.name + ' includes' : 'Add the usual deliverables'}: ${t}`; $('.tpl-chk', m).hidden = !t; };
   drawTpl(); $('#q-type').addEventListener('change', drawTpl);
@@ -1601,7 +1777,7 @@ function openQuickAdd(date) {
       instagram: prev ? prev.instagram : '', email: prev ? prev.email : '', source: prev ? prev.source : '',
     };
   };
-  $('#qMore').onclick = () => { const v = { ...read(), _tpl: $('#q-tpl').checked }; closeLayers(); openProject(null, v); };
+  $('#qMore').onclick = () => { const v = { ...read(), _tpl: $('#q-tpl').checked, _typed: true }; closeLayers(); openProject(null, v); };
   $('#qForm').onsubmit = e => {
     e.preventDefault();
     const v = read();
@@ -1631,7 +1807,7 @@ function searchAll(q) {
     ['Deliverables', db.items.filter(i => project(i.projectId) && hit(i.title, i.type, i.notes, ptitle(i.projectId), project(i.projectId).client))
       .map(i => ({ go: 'i:' + i.projectId, d: i.due || dayOf(project(i.projectId)), b: itemLabel(i), s: `${ptitle(i.projectId)}${i.due ? ' · due ' + fmtDate(i.due) : ''}`, r: `<span class="tag ${i.status === 'Delivered' ? 't-ok' : 't-warn'}">${i.status}</span>` }))],
     ['Invoices & quotes', db.docs.filter(d => hit(d.no, d.client, docKind(d.kind), ptitle(d.projectId)))
-      .map(d => ({ go: 'd:' + d.projectId, d: d.created, b: `${docKind(d.kind)} ${d.no}`, s: `${d.client} · ${fmtDate(d.date)}`, r: money(d.total) }))],
+      .map(d => ({ go: 'd:' + d.projectId, d: d.created, b: `${docKind(d.kind)} ${d.no}`, s: `${d.client} · ${fmtDate(d.date)}`, r: money(docInfo(d).total) }))],
     ['Expenses', db.expenses.filter(x => hit(x.note, x.category, ptitle(x.projectId), String(x.amount)))
       .map(x => ({ go: 'x:' + x.id, d: x.date, b: x.note || x.category, s: `${x.category} · ${fmtDate(x.date)}${x.projectId ? ' · ' + ptitle(x.projectId) : ''}`, r: money(x.amount) }))],
     ['Retainers', db.retainers.filter(r => hit(r.client, r.brand, r.phone, phoneKeys(r.phone), r.instagram, r.platforms))
@@ -1684,7 +1860,25 @@ function searchGo(go) {
 // ───────────────────────────── layers ─────────────────────────────
 let lastFocus = null;
 function showLayer(el) { lastFocus = document.activeElement; $('#scrim').hidden = false; el.hidden = false; document.body.style.overflow = 'hidden'; }
+// An open form sets ui.guard: { dirty(), save() }. Closing it with changes asks first instead of losing them.
+function askClose() {
+  // Something opened on top of a project (an expense, a quotation) closes on its own.
+  if (!$('#drawer').hidden && !$('#modal').hidden) { $('#modal').hidden = true; $('#modal').innerHTML = ''; return; }
+  const g = ui.guard;
+  if (!g || !g.dirty()) { closeLayers(); return; }
+  if ($('#unsaved')) return;
+  const bar = document.createElement('div'); bar.id = 'unsaved'; bar.className = 'unsaved'; bar.setAttribute('role', 'alertdialog'); bar.setAttribute('aria-label', 'Unsaved changes');
+  bar.innerHTML = '<b>You have unsaved changes</b><div><button type="button" class="btn sm ghost" id="unKeep">Keep editing</button><button type="button" class="btn sm danger" id="unDrop">Discard</button><button type="button" class="btn sm primary" id="unSave">Save</button></div>';
+  $(g.at).append(bar);
+  $('#unKeep').onclick = () => bar.remove();
+  $('#unDrop').onclick = closeLayers;
+  $('#unSave').onclick = () => { bar.remove(); g.save(); };
+  $('#unSave').focus();
+}
+// The form's fields as text, to tell whether anything was changed.
+const formText = sel => JSON.stringify($$(`${sel} input, ${sel} select, ${sel} textarea`).filter(e => !['payAmt', 'payDate'].includes(e.id)).map(e => (e.type === 'checkbox' ? e.checked : e.value)));
 function closeLayers() {
+  ui.guard = null;
   ['#drawer', '#modal'].forEach(s => { $(s).hidden = true; $(s).innerHTML = ''; });
   $('#scrim').hidden = true; document.body.style.overflow = '';
   if (lastFocus && lastFocus.focus) lastFocus.focus();
@@ -1695,7 +1889,7 @@ function closeLayers() {
 // Every one you make is saved (Documents tab in the Sheet) and can be printed again exactly as sent.
 // Styled like ronysaad.com: dark page, orange glow, Space Grotesk, thin lines.
 const docDate = d => new Date(d + 'T00:00').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
-const docKind = k => (k === 'quote' ? 'Quotation' : 'Invoice');
+const docKind = k => (k === 'statement' ? 'Statement' : k === 'quote' ? 'Quotation' : 'Invoice');
 function docSnapshot(p, kind, dep) {
   const quote = kind === 'quote';
   const days = Math.max(1, num(setting('quoteDays')) || 14);
@@ -1713,6 +1907,7 @@ function docSnapshot(p, kind, dep) {
   };
 }
 function docHtml(s, d) {
+  if (s.kind === 'statement') return statementHtml(s, d);
   const quote = s.kind === 'quote', b = s.biz, year = d.date.slice(0, 4);
   const dep = s.deposit != null ? num(s.deposit) : num(s.price) * num(s.pct) / 100;
   const cash = v => `${esc(b.currency)} ${Math.round(num(v)).toLocaleString('en-US')}`;
@@ -1742,6 +1937,25 @@ function docHtml(s, d) {
   ${s.note ? `<p class="doc-note">${esc(s.note)}</p>` : ''}
   <footer class="doc-foot"><div class="doc-bars" aria-hidden="true">${'<i></i>'.repeat(12)}</div><div><span>${esc(b.name.toUpperCase())} © ${year}</span><span>${contact}</span></div></footer>`;
 }
+function statementHtml(s, d) {
+  const b = s.biz, year = d.date.slice(0, 4), n = v => Math.round(num(v)).toLocaleString('en-US'), cash = v => `${esc(b.currency)} ${n(v)}`;
+  const contact = [b.website, b.phone, b.email].filter(Boolean).map(esc).join('<i>/</i>');
+  return `
+  <div class="doc-glow" aria-hidden="true"></div><div class="doc-rings" aria-hidden="true"></div>
+  <header class="doc-top"><span class="doc-logo">${brandMark(b.name)}</span><span class="doc-pill"><i></i>Statement / ${year}</span></header>
+  <p class="doc-eyebrow">${esc(b.tagline)}</p>
+  <h1 class="doc-title">Statement<span>.</span></h1>
+  <div class="doc-ids"><div><span>No.</span><b>${esc(d.no)}</b></div><div><span>As of</span><b>${docDate(d.date)}</b></div><div><span>Open items</span><b>${s.rows.length}</b></div></div>
+  <div class="doc-meta">
+    <div class="doc-box"><span class="doc-k">Billed to</span><b>${esc(s.client)}</b>${[s.address, s.phone, s.email, s.trn && 'TRN ' + s.trn].filter(Boolean).map(v => `<p>${esc(v)}</p>`).join('')}</div>
+    <div class="doc-box"><span class="doc-k">From</span><b>${esc(b.name)}</b>${[b.address, b.phone, b.email, b.trn && 'TRN ' + b.trn].filter(Boolean).map(v => `<p>${esc(v)}</p>`).join('')}</div>
+  </div>
+  <table class="doc-table doc-st"><thead><tr><th>Project</th><th class="n">Total</th><th class="n">Received</th><th class="n">Due</th></tr></thead><tbody>
+    ${s.rows.map(r => `<tr><td><b>${esc(r.title)}</b><small>${esc(r.no)}${r.date ? ' · ' + docDate(r.date) : ''}</small></td><td class="n">${n(r.price)}</td><td class="n">${n(r.paid)}</td><td class="n"><b>${n(r.due)}</b></td></tr>`).join('')}</tbody></table>
+  <div class="doc-sum"><div class="doc-line big"><span>Total due</span><b>${cash(s.total)}</b></div></div>
+  ${s.payInfo ? `<div class="doc-box doc-pay"><span class="doc-k">Payment details</span><p>${esc(s.payInfo)}</p></div>` : ''}
+  <footer class="doc-foot"><div class="doc-bars" aria-hidden="true">${'<i></i>'.repeat(12)}</div><div><span>${esc(b.name.toUpperCase())} © ${year}</span><span>${contact}</span></div></footer>`;
+}
 // Make an invoice or quotation for a project, save it, then print. Pressing the button again
 // without changing anything reprints the saved one instead of saving a copy.
 function printInvoice(p, kind = 'invoice', dep, print = true) {
@@ -1750,7 +1964,7 @@ function printInvoice(p, kind = 'invoice', dep, print = true) {
   let d = mine.find(x => x.data === data && x.date === today());
   if (!d) {
     const base = (kind === 'quote' ? 'QT-' : 'INV-') + (p.code.replace(/\D/g, '') || p.id.slice(-5));
-    d = normD({ id: uid(), projectId: p.id, kind, no: mine.length ? `${base}-${mine.length + 1}` : base, date: today(), client: p.client, total: kind === 'quote' ? net(p) : balance(p), data, created: new Date().toISOString() });
+    d = normD({ id: uid(), projectId: p.id, kind, no: mine.length ? `${base}-${mine.length + 1}` : base, date: today(), client: p.client, total: net(p), data, created: new Date().toISOString() });
     saveRow('docs', d);
     toast(`${docKind(kind)} ${d.no} saved`);
   }
@@ -1841,7 +2055,7 @@ async function docPdf(d) {
 async function shareDoc(d, file) {
   try {
     if (!file) { toast('Making the PDF…'); file = await docPdf(d); }
-    const first = d.client.split(/\s+/)[0] || 'there';
+    const first = firstName(d.client);
     const text = `Hi ${first}, please find your ${docKind(d.kind).toLowerCase()} ${d.no} attached. Thank you! — ${setting('businessName')}`;
     if (navigator.canShare && navigator.canShare({ files: [file] })) { await navigator.share({ files: [file], text }); return; }
     const a = document.createElement('a'); a.href = URL.createObjectURL(file); a.download = file.name;
@@ -1863,10 +2077,12 @@ function readyToSend(d, file) {
   $$('[data-sclose]', m).forEach(b => { b.onclick = close; });
   $('#sendNow').onclick = () => { close(); shareDoc(d, file); };
 }
+// The full amount and what was still due, from the saved copy (older rows kept only the balance).
+function docInfo(d) { try { const s = JSON.parse(d.data); if (s.price != null) return { total: num(s.price), due: num(s.balance) }; } catch (e) { /* use the row */ } return { total: d.total, due: d.total }; }
 function docRow(d, showClient) {
   const p = project(d.projectId);
-  return `<div class="mini-it doc-it" data-doc="${esc(d.id)}" role="button" tabindex="0"><div><b><span class="doc-kind k-${d.kind}">${docKind(d.kind)}</span> ${esc(d.no)} · ${money(d.total)}</b>
-    <small>${showClient ? esc(d.client) + ' · ' : ''}${fmtDate(d.date)}${p ? ' · ' + esc(p.title) : ''}${d.kind === 'quote' ? ' · total' : ' · balance due'}</small></div>
+  return `<div class="mini-it doc-it" data-doc="${esc(d.id)}" role="button" tabindex="0"><div><b><span class="doc-kind k-${d.kind}">${docKind(d.kind)}</span> ${esc(d.no)} · ${money(docInfo(d).total)}</b>
+    <small>${showClient ? esc(d.client) + ' · ' : ''}${fmtDate(d.date)}${p ? ' · ' + esc(p.title) : ''}${d.kind === 'quote' ? '' : docInfo(d).due ? ` · ${money(docInfo(d).due)} due when sent` : ' · paid'}</small></div>
     <div class="r"><button type="button" class="btn sm wa" data-doc-share="${esc(d.id)}">Send PDF</button><button type="button" class="btn sm" data-doc="${esc(d.id)}">Open PDF</button><button type="button" class="btn sm ghost" data-doc-del="${esc(d.id)}" aria-label="Delete ${esc(d.no)}">Delete</button></div></div>`;
 }
 function docsBody() {
@@ -1945,7 +2161,7 @@ function importOld(file) {
 }
 
 // ───────────────────────────── routing & events ─────────────────────────────
-const VIEWS = { today: renderToday, projects: renderProjects, clients: renderClients, money: renderMoney, retainers: renderRetainers, settings: renderSettings };
+const VIEWS = { today: renderToday, projects: renderProjects, clients: renderClients, money: renderMoney, portfolio: renderPortfolio, retainers: renderRetainers, settings: renderSettings };
 // Old addresses (the installed app may still open them) land on their new home.
 const MOVED = { home: 'today', deliver: 'today', calendar: 'today', docs: 'money/docs', team: 'money/team' };
 const JUMP = { deliver: 't-deliver', calendar: 't-cal' };
@@ -1962,7 +2178,7 @@ function render() {
   const y = window.scrollY;
   (VIEWS[ui.view] || renderToday)();
   $$('[data-v]').forEach(a => { if (a.dataset.v === ui.view) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
-  $('#moreBtn').toggleAttribute('aria-current', ['retainers', 'settings'].includes(ui.view));
+  $('#moreBtn').toggleAttribute('aria-current', ['portfolio', 'retainers', 'settings'].includes(ui.view));
   window.scrollTo(0, ui.keepScroll ? y : 0);
   ui.keepScroll = false;
   if (ui.jump) { jump(ui.jump); ui.jump = ''; }
@@ -1972,7 +2188,7 @@ function route() {
   let h = location.hash.slice(1);
   if (MOVED[h]) { ui.jump = JUMP[h] || ''; h = MOVED[h]; history.replaceState(null, '', '#' + h); }
   const [v, sub] = h.split('/');
-  ui.view = VIEWS[v] ? v : 'today';
+  ui.view = VIEWS[v] ? v : 'today'; ui.setDirty = false;
   if (ui.view === 'money') ui.mtab = MTABS[sub] ? sub : 'report';
   if (ui.view === 'projects') { ui.pview = ['list', 'board'].includes(sub) ? sub : store.get(APP + '.pview', 'list'); store.set(APP + '.pview', ui.pview); }
   render();
@@ -1984,9 +2200,15 @@ document.addEventListener('click', e => {
   if (t.closest('[data-stop]')) { e.stopPropagation(); return; }
   const c = sel => t.closest(sel);
   let el;
-  if ((el = c('[data-status]'))) { e.stopPropagation(); ui.keepScroll = true; const p = project(el.dataset.status); patchProject(p.id, { status: el.dataset.to }); toast(`${p.code} → ${el.dataset.to}`); return; }
+  if ((el = c('[data-status]'))) { e.stopPropagation(); setStatus(el.dataset.status, el.dataset.to); return; }
   if ((el = c('[data-dep-paid]'))) { ui.keepScroll = true; const p = project(el.dataset.depPaid), dep = depositOf(p), tentative = !booked(p); if (dep) patchProject(p.id, { paid: Math.max(p.paid, dep.amt), ...(tentative ? { status: 'Booked' } : {}) }); toast(`${p.client}: deposit received${tentative ? ' · now booked' : ''}`); return; }
   if ((el = c('[data-paid]'))) { ui.keepScroll = true; const p = project(el.dataset.paid); patchProject(p.id, { paid: net(p) }); toast(`${p.client} marked paid`); return; }
+  if ((el = c('[data-pfilter]'))) { ui.pfilter = el.dataset.pfilter; ui.keepScroll = true; render(); return; }
+  if ((el = c('[data-pf]'))) {
+    e.stopPropagation(); const p = project(el.dataset.pf), was = { posted: p.posted, noPost: p.noPost }, to = el.dataset.to;
+    ui.keepScroll = true; patchProject(p.id, { posted: to === 'posted', noPost: to === 'skip' });
+    toast({ posted: 'Marked as posted', skip: 'Not for your page', todo: 'Back in To post' }[to], false, () => { ui.keepScroll = true; patchProject(p.id, was); }); return;
+  }
   if ((el = c('[data-posted]'))) { ui.keepScroll = true; patchProject(el.dataset.posted, { posted: true }); toast('Marked as posted'); return; }
   if ((el = c('[data-item-st]'))) {
     e.stopPropagation(); ui.keepScroll = true;
@@ -1997,15 +2219,21 @@ document.addEventListener('click', e => {
   if ((el = c('[data-jump]'))) { e.preventDefault(); jump(el.dataset.jump); return; }
   if ((el = c('[data-cfilter]'))) { ui.cfilter = el.dataset.cfilter; ui.keepScroll = true; render(); return; }
   if ((el = c('[data-dfilter]'))) { ui.dfilter = el.dataset.dfilter; ui.keepScroll = true; render(); return; }
+  if ((el = c('[data-dall]'))) { ui.dAll = !ui.dAll; ui.keepScroll = true; render(); return; }
   if ((el = c('[data-dshowdone]'))) { ui.dShowDone = !ui.dShowDone; ui.keepScroll = true; render(); return; }
   if ((el = c('[data-item-done]'))) { ui.keepScroll = true; patchItem(el.dataset.itemDone, { status: 'Delivered' }); toast('Delivered'); return; }
   if ((el = c('[data-crew-paid]'))) { e.stopPropagation(); ui.keepScroll = true; const cr = db.crew.find(x => x.id === el.dataset.crewPaid); patchCrew(cr.id, { paidOn: today() }); toast(`${cr.name || cr.role} marked paid`); return; }
   if ((el = c('[data-ret-month]'))) { e.stopPropagation(); ui.keepScroll = true; toggleRetMonth(el.dataset.retMonth, el.dataset.m); toast(`${monthName(el.dataset.m)} marked paid`); return; }
   if ((el = c('[data-ret-report]'))) { ui.keepScroll = true; const r = db.retainers.find(x => x.id === el.dataset.retReport); patchRetainer(r.id, { nextReport: addMonths(r.nextReport || today(), 1) }); toast('Next report set for ' + fmtDate(r.nextReport)); return; }
+  if ((el = c('[data-ping]'))) {
+    const p = project(el.dataset.ping); saveClientInfo(p, { ...clientInfo(p), ping: today() });
+    setTimeout(() => { ui.keepScroll = true; render(); }, 300);
+    if (el.tagName !== 'A') toast('Hidden for 60 days'); return;
+  }
   if (c('a.wa')) return;
   if ((el = c('[data-add]'))) { openQuickAdd(); return; }
   if ((el = c('[data-add-day]'))) { openQuickAdd(el.dataset.addDay); return; }
-  if ((el = c('[data-close]')) || t.id === 'scrim') { closeLayers(); return; }
+  if ((el = c('[data-close]')) || t.id === 'scrim') { askClose(); return; }
   if ((el = c('[data-filter]'))) { e.preventDefault(); ui.filter = el.dataset.filter; if (ui.view !== 'projects' || ui.pview !== 'list') go('projects/list'); else { ui.keepScroll = true; render(); } return; }
   if ((el = c('[data-pview]'))) { go('projects/' + el.dataset.pview); return; }
   if ((el = c('[data-kcancel]'))) { ui.showCancelled = !ui.showCancelled; ui.keepScroll = true; render(); return; }
@@ -2022,7 +2250,8 @@ document.addEventListener('click', e => {
   if ((el = c('[data-doc-share]'))) { e.stopPropagation(); const d = db.docs.find(x => x.id === el.dataset.docShare); if (d) shareDoc(d); return; }
   if ((el = c('[data-doc]'))) { e.stopPropagation(); const d = db.docs.find(x => x.id === el.dataset.doc); if (d) printDoc(d); return; }
   if ((el = c('[data-doc-kind]'))) { ui.docKind = el.dataset.docKind; ui.keepScroll = true; render(); return; }
-  if ((el = c('[data-client-open]'))) { openClient(el.dataset.clientOpen); return; }
+  if ((el = c('[data-statement]'))) { e.preventDefault(); const d = statementDoc(el.dataset.statement); if (d) shareDoc(d); return; }
+  if ((el = c('[data-client-open]'))) { if (ui.guard && ui.guard.dirty()) { askClose(); return; } ui.guard = null; openClient(el.dataset.clientOpen); return; }
   if ((el = c('[data-client-new]'))) {
     const cl = clientMap().get(el.dataset.clientNew); closeLayers();
     openProject(null, { client: cl.name, phone: cl.phone, email: cl.email, instagram: cl.instagram, source: [...cl.sources].pop() || '' }); return;
@@ -2033,6 +2262,10 @@ document.addEventListener('click', e => {
   if ((el = c('[data-ret-new]'))) { openRetainer(); return; }
   if ((el = c('[data-exp-new]'))) { openExpense(null, { date: today() }); return; }
   if ((el = c('[data-exp-open]'))) { e.preventDefault(); openExpense(el.dataset.expOpen, null, $('#drawer').hidden ? null : () => $('#moneySum') && $('#f-price').dispatchEvent(new Event('input', { bubbles: true }))); return; }
+  if ((el = c('[data-rep-stop]'))) {
+    if (!el.classList.contains('arm')) { el.classList.add('arm'); el.textContent = 'Tap again to stop'; return; }
+    saveSetting('repeats', JSON.stringify(repeats().filter(r => r.id !== el.dataset.repStop))); ui.keepScroll = true; render(); toast('Stopped'); return;
+  }
   if ((el = c('[data-money-csv]'))) { exportMoneyCsv(); return; }
   if ((el = c('[data-ret-open]'))) { openRetainer(el.dataset.retOpen); return; }
   if ((el = c('[data-more]'))) { openMore(); return; }
@@ -2049,6 +2282,7 @@ document.addEventListener('click', e => {
   if ((el = c('[data-day]'))) { ui.calSel = el.dataset.day; ui.keepScroll = true; render(); return; }
   if ((el = c('[data-period]'))) { ui.period = el.dataset.period; ui.keepScroll = true; render(); }
 });
+document.addEventListener('toggle', e => { const k = e.target.dataset && e.target.dataset.keep; if (k) ui.open[e.target.open ? 'add' : 'delete'](k); }, true);
 document.addEventListener('change', e => {
   const d = e.target.closest('[data-item-due]'); if (!d) return;
   ui.keepScroll = true; patchItem(d.dataset.itemDue, { due: d.value }); toast(d.value ? `Due ${fmtDate(d.value)}` : 'Due date removed');
@@ -2064,7 +2298,7 @@ document.addEventListener('submit', e => {
   ui.keepScroll = true; render(); toast(`${itemLabel(it)} added`);
 });
 document.addEventListener('keydown', e => {
-  if (e.key === 'Escape' && !$('#scrim').hidden) closeLayers();
+  if (e.key === 'Escape' && !$('#scrim').hidden) askClose();
   if (e.key === 'Enter' && e.target.matches('.row[data-open], .dl-head[data-open], .alert[data-open], .mini-it[data-open], .kcard[data-open]')) openProject(e.target.dataset.open, null, e.target.dataset.ptab);
   if (e.key === 'Enter' && e.target.matches('.row[data-ret-open], .alert[data-ret-open]')) openRetainer(e.target.dataset.retOpen);
   if (e.key === 'Enter' && e.target.matches('[data-client-open]')) openClient(e.target.dataset.clientOpen);
@@ -2117,3 +2351,5 @@ function boot() {
   pull(true);
 }
 boot();
+// Tells index.html the app started; without it, it offers a way out instead of an empty page.
+window.appReady = true;

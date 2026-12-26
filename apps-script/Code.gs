@@ -18,7 +18,7 @@
 const TABLES = {
   projects: ['id', 'code', 'client', 'phone', 'email', 'instagram', 'title', 'type', 'date', 'time',
              'location', 'price', 'paid', 'expenses', 'status', 'marketing', 'posted', 'source',
-             'drive', 'notes', 'created', 'updated', 'calEvent', 'discount', 'hours'],
+             'drive', 'notes', 'created', 'updated', 'calEvent', 'discount', 'hours', 'payments', 'noPost'],
   items: ['id', 'projectId', 'title', 'status', 'due', 'notes', 'type', 'qty'],
   crew: ['id', 'projectId', 'name', 'role', 'fee', 'paidOn', 'notes'],
   retainers: ['id', 'client', 'brand', 'phone', 'instagram', 'platforms', 'fee', 'adBudget', 'start', 'renewal',
@@ -30,8 +30,8 @@ const TABLES = {
 const SHEET_NAMES = { projects: 'Projects', items: 'Deliverables', crew: 'Team', retainers: 'Retainers', expenses: 'Expenses', docs: 'Documents', settings: 'Settings' };
 // Columns stored as plain text so Sheets never turns them into numbers or dates.
 const TEXT_COLS = ['id', 'projectId', 'code', 'no', 'data', 'phone', 'date', 'time', 'due', 'created', 'updated', 'value',
-                   'paidOn', 'start', 'renewal', 'nextReport', 'paidMonths', 'discount'];
-const MAX_FAILS = 5, LOCK_SECONDS = 15 * 60;
+                   'paidOn', 'start', 'renewal', 'nextReport', 'paidMonths', 'discount', 'payments', 'noPost'];
+const MAX_FAILS = 5, LOCK_SECONDS = 15 * 60, BACKUPS_KEPT = 8;
 const CAL_NAME = 'Freelance', CAL_TZ = 'Asia/Dubai', SHOOT_HOURS = 3;
 
 function setup() {
@@ -50,16 +50,8 @@ function doGet() {
 function doPost(e) {
   let req = {};
   try { req = JSON.parse(e.postData.contents); } catch (err) { return out_({ ok: false, error: 'Bad request' }); }
-  const key = PropertiesService.getScriptProperties().getProperty('APP_KEY');
-  // Lock everyone out for 15 minutes after 5 wrong passcodes, so it can't be guessed.
-  const cache = CacheService.getScriptCache();
-  const fails = Number(cache.get('fails') || 0);
-  if (fails >= MAX_FAILS) return out_({ ok: false, error: 'Too many wrong tries. Try again in 15 minutes.' });
-  if (!key || String(req.key) !== key) {
-    cache.put('fails', String(fails + 1), LOCK_SECONDS);
-    return out_({ ok: false, error: 'Wrong passcode' });
-  }
-  if (fails) cache.remove('fails');
+  const refused = login_(req);
+  if (refused) return out_({ ok: false, error: refused });
 
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
@@ -67,7 +59,8 @@ function doPost(e) {
     switch (req.action) {
       case 'all':
         // schema 'auto' tells the app that new fields are saved without another script update.
-        return out_({ ok: true, schema: 'auto', projects: read_('projects'), items: read_('items'), crew: read_('crew'),
+        // token lets this device in even while wrong passcodes have the login locked. backup is the last backup's date.
+        return out_({ ok: true, schema: 'auto', token: token_(), backup: lastBackup_(), projects: read_('projects'), items: read_('items'), crew: read_('crew'),
                       retainers: read_('retainers'), expenses: read_('expenses'), docs: read_('docs'), settings: read_('settings') });
       case 'upsert':
         upsert_(req.table, req.rows || []);
@@ -84,6 +77,8 @@ function doPost(e) {
           upsert_(t, (req.data && req.data[t]) || []);
         });
         return out_({ ok: true });
+      case 'backup':
+        return out_({ ok: true, backup: backup_() });
       default:
         return out_({ ok: false, error: 'Unknown action' });
     }
@@ -92,6 +87,60 @@ function doPost(e) {
   } finally {
     lock.releaseLock();
   }
+}
+
+// Empty when the request may go on, otherwise why not. After 5 wrong passcodes new logins wait 15 minutes, so the
+// passcode can't be guessed; devices already connected carry a token and keep working.
+function login_(req) {
+  const props = PropertiesService.getScriptProperties(), key = props.getProperty('APP_KEY');
+  if (!key) return 'Wrong passcode';
+  if (req.token && String(req.token) === token_()) return '';
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000); // one at a time, so many guesses at once can't slip past the count
+  try {
+    const cache = CacheService.getScriptCache(), fails = Number(cache.get('fails') || 0);
+    if (fails >= MAX_FAILS) return 'Too many wrong tries. Try again in 15 minutes.';
+    if (String(req.key) !== key) { cache.put('fails', String(fails + 1), LOCK_SECONDS); return 'Wrong passcode'; }
+    if (fails) cache.remove('fails');
+    return '';
+  } finally { lock.releaseLock(); }
+}
+
+// Made from a secret and the passcode, so changing the passcode signs every device out.
+function token_() {
+  const props = PropertiesService.getScriptProperties();
+  let secret = props.getProperty('SECRET');
+  if (!secret) { secret = Utilities.getUuid() + Utilities.getUuid(); props.setProperty('SECRET', secret); }
+  return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, secret + ':' + props.getProperty('APP_KEY')));
+}
+
+// ───────────────────────────── weekly backup ─────────────────────────────
+// Copies every tab to a separate spreadsheet in your Drive. After 8 backups the oldest file is written over.
+function lastBackup_() { return PropertiesService.getScriptProperties().getProperty('BACKUP_AT') || ''; }
+function backup_() {
+  const props = PropertiesService.getScriptProperties();
+  const files = JSON.parse(props.getProperty('BACKUPS') || '[]'); // file ids, oldest first
+  const today = Utilities.formatDate(new Date(), CAL_TZ, 'yyyy-MM-dd'), name = 'Studio backup ' + today;
+  let ss = null;
+  if (files.length >= BACKUPS_KEPT) { try { ss = SpreadsheetApp.openById(files.shift()); ss.rename(name); } catch (err) { ss = null; } }
+  if (!ss) ss = SpreadsheetApp.create(name);
+  files.push(ss.getId());
+  props.setProperty('BACKUPS', JSON.stringify(files)); // noted first, so a backup that stops halfway is reused, not left behind
+  Object.keys(TABLES).forEach(t => {
+    const values = sheet_(t).getDataRange().getValues().map((r, i, all) => r.map((v, c) => cell_(v, all[0][c])));
+    const sh = ss.getSheetByName(SHEET_NAMES[t]) || ss.insertSheet(SHEET_NAMES[t]);
+    sh.clear();
+    room_(sh, values.length, values[0].length);
+    sh.getRange(1, 1, values.length, values[0].length).setNumberFormat('@').setValues(values);
+  });
+  props.setProperty('BACKUP_AT', today);
+  return today;
+}
+
+// A new tab has 26 columns and 1000 rows; add more when they are needed.
+function room_(sh, rows, cols) {
+  if (sh.getMaxRows() < rows) sh.insertRowsAfter(sh.getMaxRows(), rows - sh.getMaxRows());
+  if (sh.getMaxColumns() < cols) sh.insertColumnsAfter(sh.getMaxColumns(), cols - sh.getMaxColumns());
 }
 
 function out_(obj) {
@@ -108,6 +157,7 @@ function sheet_(table) {
   const missing = TABLES[table].filter(c => header.indexOf(c) === -1);
   if (missing.length) {
     const start = header.filter(String).length + 1;
+    room_(sh, 1, start + missing.length - 1);
     sh.getRange(1, start, 1, missing.length).setValues([missing]);
     sh.getRange(1, 1, 1, start + missing.length - 1).setFontWeight('bold');
     sh.setFrozenRows(1);
@@ -149,6 +199,7 @@ function ensureCols_(sh, rows) {
   const extra = Object.keys(seen).filter(k => cols.indexOf(k) === -1 && /^[A-Za-z][A-Za-z0-9]{0,40}$/.test(k));
   if (!extra.length) return cols;
   const start = cols.filter(String).length + 1;
+  room_(sh, 1, start + extra.length - 1);
   sh.getRange(1, start, 1, extra.length).setValues([extra]).setFontWeight('bold');
   sh.getRange(2, start, Math.max(1, sh.getMaxRows() - 1), extra.length).setNumberFormat('@');
   return headers_(sh);

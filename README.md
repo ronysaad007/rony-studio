@@ -13,8 +13,13 @@ A static web app (GitHub Pages) that reads and writes a private Google Sheet thr
 - **Quotations & discounts**: a new booking can be a Quotation (not counted as a booking until the client accepts); discounts as % or a fixed amount show on quotations and invoices
 - **Packages**: ready-made offers (type, price, what's included) set up in Settings; pick one on a booking and it fills everything in
 - **Send PDF**: every invoice and quotation can go straight to WhatsApp (or Mail) as a PDF from the phone; on a computer it downloads
+- **Statement of account**: everything one client owes in one PDF or one WhatsApp message (Money → To collect, or the client's page)
+- **Repeating expenses**: tick "Repeats every month" on an expense and it adds itself each month
+- **Say hi again** (Today): past clients worth a message, with the WhatsApp text ready
+- **Portfolio** (More): delivered shoots still to post on your page
+- **Weekly backup**: once a week the Sheet copies itself to a "Studio backup" file in your Drive; the last 8 are kept
 - **Search** (🔍 or `/`): projects, clients, deliverables, invoices & quotes, expenses and retainers, by name, phone, code or number
-- **More (…)**: Retainers and Settings
+- **More (…)**: Portfolio, Retainers and Settings
 - Invoices (print / Save as PDF), WhatsApp message templates, CSV and JSON export
 
 ## Setup
@@ -55,3 +60,7 @@ Alaa's colours (gold on black) are in `alaa/theme.css`, and his gold icon in `al
 
 To add another studio, copy `alaa/` to a new folder, change `id`, `title` and `defaults` in its `config.js`,
 the colours in `theme.css`, the `name`/`id` in its `manifest.webmanifest`, and `self.APP` in its `sw.js`.
+
+## Tests
+
+`npm install`, then `npm test`: opens the app in a browser with made-up data (never the real Sheet) on a computer and a phone size, and runs `Code.gs` against stand-ins for Google's services. GitHub runs the same tests on every pull request.
