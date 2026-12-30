@@ -30,6 +30,23 @@ assert(post({ action: 'all', key: '123456', token }).ok, 'a connected device kee
 for (let i = 0; i < 10; i++) assert(post({ action: 'backup', token }).ok);
 assert.equal(Object.keys(files).length, 8, 'the oldest file is used again');
 assert.equal(files.f1.tabs.Expenses.getRange(2, 1).getValues()[0][0], 'e1');
+assert(!files.f1.tabs.Photos, 'photos stay out of the backup');
+// The client's page: only with the secret, only this project, never prices; answers once per round.
+const T = 'a'.repeat(32), page = x => post({ action: 'review', t: T, ...x });
+const save = row => assert(post({ action: 'upsert', token, table: 'projects', rows: [{ id: 'p1', ...row }] }).ok);
+save({ title: 'Reel', client: 'Secret Client', price: 5555, notes: 'private', drive: 'https://drive/x', share: T, sentAt: '2020-01-01T00:00:00.000Z', rounds: '1' });
+assert(!post({ action: 'review', t: '' }).ok); assert(!post({ action: 'review', t: 'b'.repeat(32) }).ok);
+let pageNow = page({}).page; assert.equal(pageNow.state, 'open'); assert.equal(pageNow.left, 1); assert.equal(pageNow.link, 'https://drive/x');
+assert.doesNotMatch(JSON.stringify(pageNow), /5555|private|Secret Client/);
+assert(!page({ decision: 'changes', note: ' ' }).ok);
+pageNow = page({ decision: 'changes', note: '=1+1' }).page; assert.equal(pageNow.state, 'changes'); assert.equal(pageNow.asked[0].note, '=1+1');
+assert.equal(post({ action: 'all', token }).reviews[0].note, ' =1+1', 'never a formula');
+page({ decision: 'approved' }); assert.equal(post({ action: 'all', token }).reviews.length, 1, 'one answer each time');
+save({ sentAt: '2100-01-01T00:00:00.000Z' }); assert.match(page({ decision: 'changes', note: 'more' }).error, /used/);
+save({ share: '' }); assert(!page({}).ok, 'a stopped link is closed');
+assert(post({ action: 'upsert', token, table: 'covers', rows: [{ id: 'p1', data: 'x' }, { id: 'p2', data: 'y' }] }).ok);
+assert.deepEqual(post({ action: 'covers', token, ids: ['p2'] }).covers.map(c => c.id), ['p2']);
+assert.equal(post({ action: 'all', token }).covers, undefined);
 props.APP_KEY = '999999'; delete cache.fails;
 assert.equal(post({ action: 'all', key: '123456', token }).error, 'Wrong passcode', 'a new passcode signs devices out');
-console.log('ok   Apps Script: login, lock, new columns, backup');
+console.log('ok   Apps Script: login, lock, new columns, backup, client page, photos');

@@ -3,8 +3,11 @@
 Bookings, deliveries and money for Rony Saad's freelance photography & film work.
 A static web app (GitHub Pages) that reads and writes a private Google Sheet through a small Apps Script.
 
-- **Today**: upcoming shoots with a countdown, inquiries, deliveries due or late (tick them off inline), other to-dos and the month calendar. No money here
-- **Projects**: a list with one-tap status (Booked → Shot → Editing → Delivered), search and filters, or a pipeline board with a column per stage (drag cards, or tap the next step). Each project opens in tabs: Overview, Deliverables, Money, Invoices & quotes, Notes
+- **Today**: the next shoot (or what to deliver first), *Your move* (what only you can do now) and *Waiting on clients* (who has to approve, pay or answer, and for how many days, with a reminder button). Deliveries and the month calendar open with a tap. No money amounts here
+- **Projects**: grouped by stage with one next step on each line, search and filters, or a board with a column per stage (drag cards, or tap the next step). Each project opens in tabs: Overview, Deliverables, Money, Invoices & quotes, Notes
+- **Photos**: a project shows a drawing for its shoot type until you add your own photo (Overview tab)
+- **Client link** (Deliverables tab): a private page per project where the client approves the work or asks for changes, with a limit on rounds. They see the project's name, photo, message and files link, never prices or other projects. Stop it any time
+- **Dark, light, or like the phone**, and **Go back to the old look** (Settings)
 - **Deliverables per shoot type**: each new booking gets the usual deliverables for its type, with due dates from the shoot date (edit the lists in Settings)
 - **Clients**: built from your projects, with lifetime value, what they owe and WhatsApp
 - **Money**: what's still to collect (balances, deposits, retainer fees, with WhatsApp reminders), revenue, spending and profit for the chosen period; sub-tabs for Charts, Invoices & quotes, Expenses and Team
@@ -31,13 +34,16 @@ A static web app (GitHub Pages) that reads and writes a private Google Sheet thr
 5. Open the app, paste the URL and passcode.
 6. Settings → **Import old data.json** to bring in the projects from the old dashboard.
 
-The Sheet stays private. The web app only answers requests that carry the passcode.
+The Sheet stays private. The web app only answers requests that carry the passcode. The one exception is a client's page: it answers to that project's long secret link, with that project's page only.
 
 ## Files
 
 | File | What it is |
 |---|---|
 | `index.html`, `styles.css`, `app.js` | The app |
+| `client.html` | The client's page |
+| `covers.js` | The drawings used as covers |
+| `old/` | The app as it was before the redesign, on the same data. Frozen: don't edit |
 | `apps-script/Code.gs` | Google Sheet backend (paste into Apps Script) |
 | `icon.svg` | App icon |
 

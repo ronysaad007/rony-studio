@@ -18,7 +18,8 @@
 const TABLES = {
   projects: ['id', 'code', 'client', 'phone', 'email', 'instagram', 'title', 'type', 'date', 'time',
              'location', 'price', 'paid', 'expenses', 'status', 'marketing', 'posted', 'source',
-             'drive', 'notes', 'created', 'updated', 'calEvent', 'discount', 'hours', 'payments', 'noPost'],
+             'drive', 'notes', 'created', 'updated', 'calEvent', 'discount', 'hours', 'payments', 'noPost',
+             'cover', 'share', 'sentAt', 'rounds', 'show', 'ask'],
   items: ['id', 'projectId', 'title', 'status', 'due', 'notes', 'type', 'qty'],
   crew: ['id', 'projectId', 'name', 'role', 'fee', 'paidOn', 'notes'],
   retainers: ['id', 'client', 'brand', 'phone', 'instagram', 'platforms', 'fee', 'adBudget', 'start', 'renewal',
@@ -26,11 +27,13 @@ const TABLES = {
   expenses: ['id', 'date', 'category', 'amount', 'projectId', 'note', 'created'],
   docs: ['id', 'projectId', 'kind', 'no', 'date', 'client', 'total', 'data', 'created'],
   settings: ['id', 'value'],
+  reviews: ['id', 'projectId', 'at', 'decision', 'note'],
+  covers: ['id', 'data'],
 };
-const SHEET_NAMES = { projects: 'Projects', items: 'Deliverables', crew: 'Team', retainers: 'Retainers', expenses: 'Expenses', docs: 'Documents', settings: 'Settings' };
+const SHEET_NAMES = { projects: 'Projects', items: 'Deliverables', crew: 'Team', retainers: 'Retainers', expenses: 'Expenses', docs: 'Documents', settings: 'Settings', reviews: 'Client answers', covers: 'Photos' };
 // Columns stored as plain text so Sheets never turns them into numbers or dates.
 const TEXT_COLS = ['id', 'projectId', 'code', 'no', 'data', 'phone', 'date', 'time', 'due', 'created', 'updated', 'value',
-                   'paidOn', 'start', 'renewal', 'nextReport', 'paidMonths', 'discount', 'payments', 'noPost'];
+                   'paidOn', 'start', 'renewal', 'nextReport', 'paidMonths', 'discount', 'payments', 'noPost', 'cover', 'share', 'sentAt', 'rounds', 'show', 'ask', 'at', 'decision', 'note'];
 const MAX_FAILS = 5, LOCK_SECONDS = 15 * 60, BACKUPS_KEPT = 8;
 const CAL_NAME = 'Freelance', CAL_TZ = 'Asia/Dubai', SHOOT_HOURS = 3;
 
@@ -50,6 +53,8 @@ function doGet() {
 function doPost(e) {
   let req = {};
   try { req = JSON.parse(e.postData.contents); } catch (err) { return out_({ ok: false, error: 'Bad request' }); }
+  // The only thing open without the passcode: one client's page, found by its long secret link.
+  if (req.action === 'review') { try { return out_(review_(req)); } catch (err) { return out_({ ok: false, error: 'Something went wrong. Please try again.' }); } }
   const refused = login_(req);
   if (refused) return out_({ ok: false, error: refused });
 
@@ -61,7 +66,8 @@ function doPost(e) {
         // schema 'auto' tells the app that new fields are saved without another script update.
         // token lets this device in even while wrong passcodes have the login locked. backup is the last backup's date.
         return out_({ ok: true, schema: 'auto', token: token_(), backup: lastBackup_(), projects: read_('projects'), items: read_('items'), crew: read_('crew'),
-                      retainers: read_('retainers'), expenses: read_('expenses'), docs: read_('docs'), settings: read_('settings') });
+                      retainers: read_('retainers'), expenses: read_('expenses'), docs: read_('docs'), settings: read_('settings'),
+                      reviews: read_('reviews'), links: true });
       case 'upsert':
         upsert_(req.table, req.rows || []);
         if (req.table === 'projects') calendarSafe_(() => syncCalendar_((req.rows || []).map(r => String(r.id))));
@@ -71,12 +77,16 @@ function doPost(e) {
         remove_(req.table, req.ids || []);
         return out_({ ok: true });
       case 'replaceAll':
-        Object.keys(TABLES).forEach(t => {
+        Object.keys(TABLES).filter(t => req.data && req.data[t]).forEach(t => {
           const sh = sheet_(t);
           if (sh.getLastRow() > 1) sh.getRange(2, 1, sh.getLastRow() - 1, sh.getLastColumn()).clearContent();
           upsert_(t, (req.data && req.data[t]) || []);
         });
         return out_({ ok: true });
+      case 'covers': { // photos are big, so the app asks only for the ones it doesn't have yet
+        const want = (req.ids || []).map(String);
+        return out_({ ok: true, covers: read_('covers').filter(r => want.indexOf(String(r.id)) !== -1) });
+      }
       case 'backup':
         return out_({ ok: true, backup: backup_() });
       default:
@@ -114,8 +124,48 @@ function token_() {
   return Utilities.base64Encode(Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, secret + ':' + props.getProperty('APP_KEY')));
 }
 
+// ───────────────────────────── the client's page ─────────────────────────────
+// The client opens client.html#<secret>. They see their project's name, your link and message, and answer once each
+// time you send it: approved, or what to change. Prices, notes and other projects are never sent here.
+function review_(req) {
+  const t = String(req.t || '');
+  const p = /^[a-z0-9]{24,64}$/.test(t) ? read_('projects').filter(r => String(r.share) === t)[0] : null;
+  if (!p || p.status === 'Cancelled') return { ok: false, error: 'This link is no longer active.' };
+  if (req.decision) {
+    const decision = String(req.decision), note = String(req.note || '').trim().slice(0, 2000);
+    if (['approved', 'changes'].indexOf(decision) === -1 || (decision === 'changes' && !note)) return { ok: false, error: 'Please write what you would like to change.' };
+    const lock = LockService.getScriptLock();
+    lock.waitLock(20000);
+    try {
+      const now = page_(p);
+      if (now.state !== 'open') return { ok: true, page: now }; // already answered, or finished
+      if (decision === 'changes' && now.left === 0) return { ok: false, error: 'All the included changes are used.' };
+      // The leading space keeps the Sheet from ever reading a client's text as a formula.
+      upsert_('reviews', [{ id: Utilities.getUuid(), projectId: String(p.id), at: new Date().toISOString(), decision: decision, note: /^[=+@-]/.test(note) ? ' ' + note : note }]);
+    } finally { lock.releaseLock(); }
+  }
+  return { ok: true, page: page_(p, true) };
+}
+function page_(p, full) {
+  const all = read_('reviews').filter(r => String(r.projectId) === String(p.id)).sort((a, b) => (String(a.at) < String(b.at) ? -1 : 1));
+  const sent = String(p.sentAt || ''), answer = sent ? all.filter(r => String(r.at) >= sent).pop() : null;
+  const used = all.filter(r => r.decision === 'changes').length;
+  const out = { state: !sent ? 'closed' : answer ? String(answer.decision) : 'open', left: String(p.rounds) === '' ? null : Math.max(0, Number(p.rounds) - used) };
+  if (!full) return out;
+  const set = {}; read_('settings').forEach(s => { set[s.id] = String(s.value); });
+  const cover = p.cover ? read_('covers').filter(c => String(c.id) === String(p.id))[0] : null;
+  out.title = String(p.title || ''); out.type = String(p.type || '');
+  const link = String(p.show || p.drive || '');
+  out.link = /^https?:\/\//.test(link) ? link : '';
+  out.message = String(p.ask || '');
+  out.name = set.businessName || 'Rony Saad'; out.phone = set.phone || '';
+  out.cover = cover ? String(cover.data) : '';
+  out.asked = all.filter(r => r.decision === 'changes').map(r => ({ at: String(r.at).slice(0, 10), note: String(r.note).trim() }));
+  return out;
+}
+
 // ───────────────────────────── weekly backup ─────────────────────────────
-// Copies every tab to a separate spreadsheet in your Drive. After 8 backups the oldest file is written over.
+// Copies every tab (except the photos) to a separate spreadsheet in your Drive. After 8 backups the oldest file is written over.
 function lastBackup_() { return PropertiesService.getScriptProperties().getProperty('BACKUP_AT') || ''; }
 function backup_() {
   const props = PropertiesService.getScriptProperties();
@@ -126,7 +176,7 @@ function backup_() {
   if (!ss) ss = SpreadsheetApp.create(name);
   files.push(ss.getId());
   props.setProperty('BACKUPS', JSON.stringify(files)); // noted first, so a backup that stops halfway is reused, not left behind
-  Object.keys(TABLES).forEach(t => {
+  Object.keys(TABLES).filter(t => t !== 'covers').forEach(t => {
     const values = sheet_(t).getDataRange().getValues().map((r, i, all) => r.map((v, c) => cell_(v, all[0][c])));
     const sh = ss.getSheetByName(SHEET_NAMES[t]) || ss.insertSheet(SHEET_NAMES[t]);
     sh.clear();

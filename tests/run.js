@@ -22,17 +22,16 @@ const seed = () => ({
   crew: [{ id: 'c1', projectId: 'p4', name: 'Helper', role: 'Editor', fee: 2000, paidOn: '' }, { id: 'c2', projectId: 'p2', name: 'Ali', role: 'Editor', fee: 100, paidOn: now }],
   retainers: [{ id: 'r1', client: 'Monthly', fee: 1000, start: month(-3), status: 'Active', paidMonths: month(-3).slice(0, 7) }],
   expenses: [], docs: [{ id: 'd1', projectId: 'p5', kind: 'invoice', no: 'INV-0005', date: day(-80), client: 'Old Friend', total: 0, created: '', data: JSON.stringify({ kind: 'invoice', price: 300, paid: 300, balance: 0, items: [], biz: {} }) }],
-  settings: [{ id: 'businessName', value: 'Test Studio' }],
+  settings: [{ id: 'businessName', value: 'Test Studio' }], reviews: [], covers: [],
 });
 
 (async () => {
-  const port = 8123, { state, close } = await serve(port, seed());
   const browser = await chromium.launch();
   let failed = 0;
-  const check = async (name, fn) => { try { await fn(); console.log('ok   ' + name); } catch (e) { failed++; console.log('FAIL ' + name + '\n     ' + e.message.split('\n').slice(0, 14).join('\n     ')); } };
-  for (const [device, viewport] of [['computer', { width: 1280, height: 850 }], ['phone', { width: 375, height: 812 }]]) {
-    console.log(`\n${device}`);
-    state.db = seed(); state.refuse = null; state.lastBackup = ''; state.backups = 0;
+  // Both sizes run side by side, each with its own pretend Sheet.
+  await Promise.all([['computer', { width: 1280, height: 850 }, 8123], ['phone', { width: 375, height: 812 }, 8124]].map(async ([device, viewport, port]) => {
+    const { state, close } = await serve(port, seed()), out = [`\n${device}`];
+    const check = async (name, fn) => { try { await fn(); out.push('ok   ' + name); } catch (e) { failed++; out.push('FAIL ' + name + '\n     ' + e.message.split('\n').slice(0, 14).join('\n     ')); } };
     const ctx = await browser.newContext({ viewport }), pg = await ctx.newPage(), errors = [];
     pg.setDefaultTimeout(6000);
     pg.on('pageerror', e => errors.push(e.message));
@@ -54,7 +53,7 @@ const seed = () => ({
         assert(await pg.evaluate(() => document.documentElement.scrollWidth <= innerWidth), v + ' is wider than the screen');
       }
     });
-    await check('late deliveries ignore delivered projects', async () => { await go('today'); assert.equal(await kpi(2), '1'); });
+    await check('late deliveries ignore delivered projects', async () => { await go('today'); assert.match(await pg.locator('#t-sum').innerText(), /· 1 late/); });
     await check('this month leaves out next month and unpaid team', async () => {
       await go('money'); await pg.click('[data-period=month]');
       const st = await pg.evaluate(() => { const m = moneyStats(...periodRange()); return [m.live.some(p => p.id === 'p4'), m.team, moneyStats('0000', '9999').team]; });
@@ -134,14 +133,54 @@ const seed = () => ({
       await go('settings'); await pg.fill('#s-tagline', 'Typing…'); await pg.evaluate(() => { document.activeElement.blur(); return pull(true); });
       assert.equal(await pg.inputValue('#s-tagline'), 'Typing…');
     });
+    await check('today: your move and who you wait for, without amounts', async () => {
+      await go('today');
+      assert.match(await pg.locator('#t-move').innerText(), /Shoot p3[\s\S]*Reel: 3 days late/);
+      const w = await pg.locator('#t-wait').innerText(); assert.match(w, /Monthly/); assert.doesNotMatch(w, /AED/);
+    });
+    await check('client link: changes, then approval, come back to Today', async () => {
+      await pg.evaluate(() => openProject('p3', null, 'items')); await pg.fill('#f-ask', 'First version'); await pg.click('#clMake'); assert.match(await pg.locator('#toast').innerText(), /Add the link/); await pg.fill('#f-show', 'https://example.com/files'); await pg.click('#clMake'); await pg.waitForSelector('#clCopy'); await settle();
+      const url = await pg.evaluate(() => reviewUrl(project('p3'))); await pg.evaluate(() => closeLayers());
+      await go('today'); assert.match(await pg.locator('#t-wait').innerText(), /to approve “Shoot p3”/);
+      const open = async () => { const c = await browser.newContext({ viewport, serviceWorkers: 'block' }), p2 = await c.newPage(); p2.on('pageerror', e => errors.push(e.message)); await p2.goto(url); await p2.waitForSelector('h1'); return p2; };
+      let c = await open(); assert.match(await c.locator('main').innerText(), /First version[\s\S]*2 rounds of changes/); assert.doesNotMatch(await c.locator('main').innerText(), /800|AED/);
+      assert(await c.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+      await c.click('#no'); await c.fill('#note', 'Bigger <b>logo</b>'); await c.click('#send'); await c.waitForSelector('text=Your changes were sent'); await c.context().close();
+      await pg.evaluate(() => pull(true)); await go('today'); assert.match(await pg.locator('#t-move').innerText(), /wants changes[\s\S]*Bigger <b>logo<\/b>/);
+      await pg.evaluate(() => openProject('p3', null, 'items')); await pg.click('#clMake'); await pg.waitForSelector('#clCopy'); await settle();
+      c = await open(); await c.click('#yes'); assert(await c.locator('#yes').isVisible(), 'one tap is not enough'); await c.click('#yes'); await c.waitForSelector('text=Approved. Thank you!'); await c.context().close();
+      await pg.evaluate(() => { closeLayers(); return pull(true); }); await go('today'); assert.match(await pg.locator('#t-move').innerText(), /approved/);
+      await pg.evaluate(() => openProject('p3', null, 'items')); await pg.click('#clStop'); await pg.click('#clStop'); await settle(); await pg.evaluate(() => closeLayers());
+      c = await open(); assert.match(await c.locator('main').innerText(), /no longer active/); await c.context().close();
+    });
+    await check('your own photo is kept in the Sheet and on the device', async () => {
+      const png = Buffer.from(await pg.evaluate(() => { const c = document.createElement('canvas'); c.width = 1600; c.height = 1200; const x = c.getContext('2d'); for (let i = 0; i < 4000; i++) { x.fillStyle = `hsl(${i * 37 % 360} 70% 50%)`; x.fillRect(i * 91 % 1600, i * 53 % 1200, 60, 60); } return c.toDataURL('image/png').split(',')[1]; }), 'base64');
+      await pg.evaluate(() => openProject('p3', null, 'overview')); await pg.setInputFiles('#phIn', { name: 'a.png', mimeType: 'image/png', buffer: png });
+      await pg.waitForSelector('#ovPhoto img'); await pg.keyboard.press('Escape'); assert(await pg.locator('#drawer').isHidden(), 'a photo is saved at once'); await settle();
+      assert(state.db.covers[0].data.length < 48000); assert(state.db.projects.find(p => p.id === 'p3').cover);
+      await pg.evaluate(() => { const s = photoStore('readwrite', t => t.clear()); return s; }); await pg.reload();
+      await pg.waitForFunction(() => window.appReady && photos.get('p3') && photos.get('p3').data); await go('projects/list'); assert.equal(await pg.locator('.row[data-open=p3] img').count(), 1);
+    });
+    await check('light and dark, kept after a reload', async () => {
+      await go('settings'); await pg.click('[data-theme-set=light]'); await pg.reload(); assert.equal(await pg.evaluate(() => document.documentElement.dataset.theme), 'light');
+      await go('settings'); await pg.click('[data-theme-set=dark]');
+    });
+    await check('back to the old look and forward again, losing nothing', async () => {
+      await pg.click('#sOld'); await pg.waitForURL('**/old/index.html'); await pg.waitForSelector('#view h1'); await settle();
+      await pg.goto(`http://localhost:${port}/`); await pg.waitForURL('**/old/index.html'); await pg.waitForSelector('#view h1');
+      await pg.evaluate(() => { patchProject('p3', { notes: 'from the old look' }); }); await settle();
+      await pg.click('.lookbar button'); await pg.waitForFunction(() => !location.pathname.includes('old') && window.appReady && typeof photos === 'object');
+      await pg.evaluate(() => patchProject('p3', { location: 'Dubai' })); await settle();
+      const p = state.db.projects.find(x => x.id === 'p3'); assert.equal(p.notes, 'from the old look'); assert(p.cover); assert.equal(p.rounds, '2'); assert.equal(p.ask, 'First version');
+    });
     await check('the weekly backup runs once', async () => assert.equal(state.backups, 1));
     await check('a broken start shows a way out', async () => {
       const c2 = await browser.newContext({ viewport, serviceWorkers: 'block' }), p2 = await c2.newPage(); await p2.route('**/app.js', r => r.fulfill({ contentType: 'text/javascript', body: 'throw new Error("x")' }));
-      await p2.goto(`http://localhost:${port}/`); assert(await p2.locator('#fixGo').isVisible()); await c2.close();
+      await p2.goto(`http://localhost:${port}/`); assert(await p2.locator('#fixGo').isVisible()); assert(await p2.locator('#fixOld').isVisible()); await c2.close();
     });
     await check('no errors in the browser', async () => assert.deepEqual(errors, []));
-    await ctx.close();
-  }
-  await browser.close(); close();
+    await ctx.close(); close(); console.log(out.join('\n'));
+  }));
+  await browser.close();
   console.log(failed ? `\n${failed} failed` : '\nAll good'); process.exit(failed ? 1 : 0);
 })();
