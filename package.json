@@ -1,0 +1,6 @@
+{
+  "name": "rony-studio",
+  "private": true,
+  "scripts": { "test": "node tests/run.js && node tests/backend.js" },
+  "devDependencies": { "playwright": "1.63.0" }
+}

@@ -8,6 +8,18 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="Studio">
+<script>
+// Before anything is drawn: open the old look if you went back to it, and choose dark or light.
+function setTheme() {
+  var get = function (k) { try { return JSON.parse(localStorage.getItem(k)); } catch (e) { return null; } }, t = get('rs.theme');
+  if (get('rs.look') === 'old') location.replace('old/index.html' + location.hash);
+  if (t === 'auto') t = matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark';
+  document.documentElement.dataset.theme = t === 'light' ? 'light' : 'dark';
+  document.querySelector('meta[name=theme-color]').content = t === 'light' ? '#f7f6f3' : '#0e0e10';
+}
+setTheme();
+try { matchMedia('(prefers-color-scheme: light)').addEventListener('change', setTheme); } catch (e) {}
+</script>
 <title>Rony Saad Studio</title>
 <meta name="mobile-web-app-capable" content="yes">
 <link rel="manifest" href="manifest.webmanifest">
@@ -20,8 +32,6 @@
 <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-<div class="grain" aria-hidden="true"></div>
-
 <!-- Connect screen -->
 <section id="connect" class="connect" hidden>
   <div class="connect-card">
@@ -32,7 +42,7 @@
         <input id="cUrl" type="url" required placeholder="https://script.google.com/macros/s/…/exec" autocomplete="off" spellcheck="false"></label>
       <label class="field"><span>Passcode</span>
         <input id="cKey" type="text" required inputmode="numeric" autocomplete="off" placeholder="Your passcode" maxlength="12"></label>
-      <button class="btn primary" type="submit" id="cGo">Open studio <span class="arrow">↗</span></button>
+      <button class="btn primary" type="submit" id="cGo">Open studio </button>
       <p class="msg" id="cMsg" role="status"></p>
     </form>
     <p class="fine">Your data lives in your own Google Sheet. This device remembers the link until you disconnect.</p>
@@ -76,6 +86,16 @@
 <div id="toast" class="toast" role="status" hidden></div>
 <div id="invoice" class="invoice" aria-hidden="true"></div>
 
+<script src="covers.js"></script>
 <script src="app.js"></script>
+<!-- If the app could not start, say so and offer a way out. Unsaved changes and the passcode are kept. -->
+<script>
+if (!window.appReady) {
+  document.body.insertAdjacentHTML('beforeend', '<section class="connect"><div class="connect-card stack"><h2>The app could not start</h2><p class="fine">Your bookings are safe in the Google Sheet.</p><button class="btn primary" type="button" id="fixGo">Load again from the Sheet</button><button class="btn" type="button" id="fixOld">Open the old look</button><p class="fine">If this keeps happening, close the app fully and open it once more in a few minutes.</p></div></section>');
+  document.getElementById('app').hidden = true;
+  document.getElementById('fixGo').onclick = function () { try { localStorage.removeItem('rs.cache'); } catch (e) {} location.reload(); };
+  document.getElementById('fixOld').onclick = function () { try { localStorage.setItem('rs.look', '"old"'); } catch (e) {} location.href = 'old/index.html'; };
+}
+</script>
 </body>
 </html>
