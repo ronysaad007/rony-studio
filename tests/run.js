@@ -174,6 +174,11 @@ const seed = () => ({
       const p = state.db.projects.find(x => x.id === 'p3'); assert.equal(p.notes, 'from the old look'); assert(p.cover); assert.equal(p.rounds, '2'); assert.equal(p.ask, 'First version');
     });
     await check('the weekly backup runs once', async () => assert.equal(state.backups, 1));
+    await check('four stages: old names from the Sheet are joined', async () => {
+      assert.deepEqual(await pg.evaluate(() => [normP({ id: 'a', status: 'Inquiry' }).status, normP({ id: 'b', status: 'Shot' }).status]), ['Quoted', 'Editing']);
+      await go('projects/board'); assert.deepEqual(await pg.locator('.kcol .kh .tag').allInnerTexts(), ['Quotation', 'Booked', 'Editing', 'Delivered']);
+      await go('today'); assert(await pg.evaluate(() => document.querySelector('.first .cover').offsetHeight <= (innerWidth < 600 ? 80 : 240)));
+    });
     await check('a broken start shows a way out', async () => {
       const c2 = await browser.newContext({ viewport, serviceWorkers: 'block' }), p2 = await c2.newPage(); await p2.route('**/app.js', r => r.fulfill({ contentType: 'text/javascript', body: 'throw new Error("x")' }));
       await p2.goto(`http://localhost:${port}/`); assert(await p2.locator('#fixGo').isVisible()); assert(await p2.locator('#fixOld').isVisible()); await c2.close();

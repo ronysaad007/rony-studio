@@ -4,14 +4,14 @@ Bookings, deliveries and money for Rony Saad's freelance photography & film work
 A static web app (GitHub Pages) that reads and writes a private Google Sheet through a small Apps Script.
 
 - **Today**: the next shoot (or what to deliver first), *Your move* (what only you can do now) and *Waiting on clients* (who has to approve, pay or answer, and for how many days, with a reminder button). Deliveries and the month calendar open with a tap. No money amounts here
-- **Projects**: grouped by stage with one next step on each line, search and filters, or a board with a column per stage (drag cards, or tap the next step). Each project opens in tabs: Overview, Deliverables, Money, Invoices & quotes, Notes
+- **Projects**: grouped by stage with one next step on each line, search and filters, or a board with a column per stage (drag cards, or tap the next step). Stages: Quotation → Booked → Editing → Delivered. Each project opens in tabs: Overview, Deliverables, Money, Invoices & quotes, Notes
 - **Photos**: a project shows a drawing for its shoot type until you add your own photo (Overview tab)
 - **Client link** (Deliverables tab): a private page per project where the client approves the work or asks for changes, with a limit on rounds. They see the project's name, photo, message and files link, never prices or other projects. Stop it any time
 - **Dark, light, or like the phone**, and **Go back to the old look** (Settings)
 - **Deliverables per shoot type**: each new booking gets the usual deliverables for its type, with due dates from the shoot date (edit the lists in Settings)
 - **Clients**: built from your projects, with lifetime value, what they owe and WhatsApp
 - **Money**: what's still to collect (balances, deposits, retainer fees, with WhatsApp reminders), revenue, spending and profit for the chosen period; sub-tabs for Charts, Invoices & quotes, Expenses and Team
-- **Charts**: the whole business at a glance for the chosen period: money over time, collected vs owed, revenue by type, shoots over time, pipeline, inquiries won, busiest weekdays, how far ahead clients book, shoot types, sources, new vs returning clients, deliverables, and what's been posted
+- **Charts**: the whole business at a glance for the chosen period: money over time, collected vs owed, revenue by type, shoots over time, pipeline, quotations won, busiest weekdays, how far ahead clients book, shoot types, sources, new vs returning clients, deliverables, and what's been posted
 - **Deposits**: pick each client's deposit and its due date when you make a quotation; Money → To collect reminds you until it comes in, with a WhatsApp reminder that includes your bank details from Settings
 - **Quotations & discounts**: a new booking can be a Quotation (not counted as a booking until the client accepts); discounts as % or a fixed amount show on quotations and invoices
 - **Packages**: ready-made offers (type, price, what's included) set up in Settings; pick one on a booking and it fills everything in

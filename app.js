@@ -56,14 +56,16 @@ let queue = store.get(QUEUE_KEY, []);
 let lastSync = store.get(APP + '.lastSync', null);
 const ui = { view: 'today', mtab: 'report', filter: 'active', dfilter: 'soon', dShowDone: false, q: '', client: '', calMonth: null, calSel: null, period: 'year', open: new Set() };
 
-const STATUSES = ['Inquiry', 'Quoted', 'Booked', 'Shot', 'Editing', 'Delivered', 'Cancelled'];
-const FLOW = ['Booked', 'Shot', 'Editing', 'Delivered'];
+const STATUSES = ['Quoted', 'Booked', 'Editing', 'Delivered', 'Cancelled'];
+// Stages that were joined: an inquiry is a quotation, and once it's shot there is editing to do. The Sheet may still hold the old names.
+const JOINED = { Inquiry: 'Quoted', Shot: 'Editing' };
+const stageName = s => (s === 'Quoted' ? 'Quotation' : s);
 const ITEM_STATUSES = ['Pending', 'Editing', 'Delivered'];
 const ROLES = ['Photographer', 'Videographer', 'Editor', 'Assistant', 'Drone', 'Other'];
 const R_STATUSES = ['Active', 'Paused', 'Cancelled'];
-const ACTIVE = ['Inquiry', 'Quoted', 'Booked', 'Shot', 'Editing'];
-// Inquiries and quotations aren't bookings yet: they don't count as money, work to deliver or busy days.
-const booked = p => !!p && !['Inquiry', 'Quoted', 'Cancelled'].includes(p.status);
+const ACTIVE = ['Quoted', 'Booked', 'Editing'];
+// Quotations aren't bookings yet: they don't count as money, work to deliver or busy days.
+const booked = p => !!p && !['Quoted', 'Cancelled'].includes(p.status);
 const DEFAULTS = {
   types: 'Wedding\nBaptism\nPortrait\nEvent\nCommercial\nReal Estate & Construction\nEditorial\nMusic Video\nOther',
   sources: 'Instagram\nWhatsApp\nReferral\nWebsite\nTikTok\nOther',
@@ -100,7 +102,7 @@ function normP(p) {
     email: String(p.email || ''), instagram: String(p.instagram || ''), title: String(p.title || ''), type: String(p.type || ''),
     date: String(p.date || ''), time: String(p.time || ''), hours: Math.max(0, num(p.hours)), location: String(p.location || ''),
     price: num(p.price), discount: normDisc(p.discount), paid: num(p.paid), payments: normPays(p.payments), expenses: num(p.expenses),
-    status: STATUSES.includes(p.status) ? p.status : 'Booked', marketing: bool(p.marketing), posted: bool(p.posted),
+    status: JOINED[p.status] || (STATUSES.includes(p.status) ? p.status : 'Booked'), marketing: bool(p.marketing), posted: bool(p.posted),
     noPost: p.noPost == null ? undefined : bool(p.noPost), source: String(p.source || ''), drive: String(p.drive || ''), notes: String(p.notes || ''),
     created: String(p.created || today()), updated: String(p.updated || ''),
   };
@@ -298,7 +300,7 @@ function payState(p) {
   if (p.paid > 0) return ['Partial', 't-warn'];
   return ['Unpaid', 't-bad'];
 }
-const STATUS_TAG = { Inquiry: 't-mute', Quoted: 't-acc', Booked: 't-info', Shot: 't-acc', Editing: 't-warn', Delivered: 't-ok', Cancelled: 't-mute' };
+const STATUS_TAG = { Quoted: 't-acc', Booked: 't-info', Editing: 't-warn', Delivered: 't-ok', Cancelled: 't-mute' };
 const nextCode = () => 'PR-' + String(db.projects.reduce((m, p) => Math.max(m, Number(p.code.replace(/\D/g, '')) || 0), 0) + 1).padStart(4, '0');
 
 // ───────────────────────────── sync ─────────────────────────────
@@ -447,7 +449,7 @@ function setStatus(id, to) {
   p.status = to; saveProject(p);
   if (open.length) saveItems(open.map(i => ({ ...i, status: 'Delivered' })));
   ui.keepScroll = true; render();
-  toast(`${p.title || p.code} → ${to}${open.length ? ` · ${open.length} deliverable${open.length === 1 ? '' : 's'} ticked off` : ''}`, false, () => {
+  toast(`${p.title || p.code} → ${stageName(to)}${open.length ? ` · ${open.length} deliverable${open.length === 1 ? '' : 's'} ticked off` : ''}`, false, () => {
     const now = project(id); if (!now) return;
     now.status = from; saveProject(now); if (open.length) saveItems(open);
     ui.keepScroll = true; render();
@@ -518,15 +520,15 @@ function alerts() {
   db.projects.forEach(p => {
     if (p.status === 'Cancelled') return;
     const ref = `${p.code} · ${p.client}`;
-    if (!p.marketing && balance(p) > 0 && ['Shot', 'Editing', 'Delivered'].includes(p.status))
+    if (!p.marketing && balance(p) > 0 && ['Editing', 'Delivered'].includes(p.status))
       out.push({ g: 'Collect payment', money: true, sev: 'bad', p, title: `${money(balance(p))} due · ${p.title}`, sub: ref, act: 'pay' });
-    if (p.date && p.date < t && ['Inquiry', 'Quoted', 'Booked'].includes(p.status))
-      out.push({ g: 'Date passed', sev: 'warn', p, title: `${p.title} was on ${fmtDate(p.date)}`, sub: 'Still marked ' + p.status, act: 'shot' });
+    if (p.date && p.date < t && ['Quoted', 'Booked'].includes(p.status))
+      out.push({ g: 'Date passed', sev: 'warn', p, title: `${p.title} was on ${fmtDate(p.date)}`, sub: 'Still marked ' + stageName(p.status), act: 'shot' });
     if (!p.date && ACTIVE.includes(p.status))
       out.push({ g: 'Missing info', sev: 'info', p, title: `${p.title} has no shoot date`, sub: ref, act: 'open' });
-    if (!p.marketing && !p.price && p.status !== 'Inquiry')
+    if (!p.marketing && !p.price)
       out.push({ g: 'Missing info', money: true, sev: 'info', p, title: `${p.title} has no price`, sub: ref, act: 'open' });
-    if (['Shot', 'Editing'].includes(p.status) && p.date && daysBetween(p.date, t) > deliverDays && !itemsOf(p.id).some(i => i.due >= t))
+    if (p.status === 'Editing' && p.date && daysBetween(p.date, t) > deliverDays && !itemsOf(p.id).some(i => i.due >= t))
       out.push({ g: 'Delivery taking long', sev: 'warn', p, title: `${p.title} shot ${daysBetween(p.date, t)} days ago`, sub: 'Not delivered yet', act: 'open' });
     if (p.marketing && !p.posted && !p.noPost && (p.status === 'Delivered' || (p.date && daysBetween(p.date, t) > postDays)))
       out.push({ g: 'Post on your page', sev: 'acc', p, title: `${p.title}`, sub: 'Free shoot, not posted yet', act: 'posted' });
@@ -539,7 +541,7 @@ function alerts() {
   });
   db.crew.forEach(c => {
     const p = project(c.projectId);
-    if (!p || c.paidOn || !c.fee || !['Shot', 'Editing', 'Delivered'].includes(p.status)) return;
+    if (!p || c.paidOn || !c.fee || !['Editing', 'Delivered'].includes(p.status)) return;
     out.push({ g: 'Pay your team', money: true, sev: 'warn', p, crew: c, title: `${money(c.fee)} to ${c.name || 'your ' + c.role.toLowerCase()}`, sub: `${c.role} · ${p.title}`, act: 'crew' });
   });
   db.retainers.filter(r => r.status === 'Active').forEach(r => {
@@ -560,7 +562,7 @@ function alertActions(a) {
   if (a.act === 'crew') return `<button class="btn sm" data-crew-paid="${a.crew.id}">Mark paid</button><button class="btn sm ghost" data-open="${p.id}">Open</button>`;
   const open = `<button class="btn sm ghost" data-open="${p.id}">Open</button>`;
   if (a.act === 'pay') return `${waBtn(p, 'pay', 'Remind')}<button class="btn sm" data-paid="${p.id}">Mark paid</button>`;
-  if (a.act === 'shot') return `<button class="btn sm" data-status="${p.id}" data-to="Shot">Mark shot</button><button class="btn sm ghost" data-status="${p.id}" data-to="Cancelled">Cancelled</button>`;
+  if (a.act === 'shot') return `<button class="btn sm" data-status="${p.id}" data-to="Editing">Shoot done</button><button class="btn sm ghost" data-status="${p.id}" data-to="Cancelled">Cancelled</button>`;
   if (a.act === 'posted') return `<button class="btn sm" data-posted="${p.id}">Mark posted</button>`;
   if (a.act === 'item') return `<button class="btn sm" data-item-done="${a.item.id}">Delivered</button>${open}`;
   return open;
@@ -603,7 +605,7 @@ const clientNames = () => [...new Set(db.projects.map(p => p.client).filter(Bool
 
 // ───────────────────────────── views ─────────────────────────────
 // One client's unpaid work, for a statement: shot or delivered projects with a balance, oldest first.
-const dueNow = p => ['Shot', 'Editing', 'Delivered'].includes(p.status) || (!!p.date && p.date < today());
+const dueNow = p => ['Editing', 'Delivered'].includes(p.status) || (!!p.date && p.date < today());
 const owedBy = key => db.projects.filter(p => clientKey(p) === key && booked(p) && !p.marketing && balance(p) > 0 && dueNow(p)).sort((a, b) => dayOf(a).localeCompare(dayOf(b)));
 function waStatement(key) {
   const ps = owedBy(key); if (!ps.length) return '';
@@ -679,7 +681,6 @@ function yourMove() {
     const v = reviewState(p);
     if (v && v.state === 'changes' && p.status !== 'Delivered') out.push({ o: 0, p, tab: 'items', title: `${p.client} wants changes`, sub: `${p.title}: “${v.note}”`, acts: openBtn(p, 'items') });
     if (v && v.state === 'approved' && (p.status !== 'Delivered' || daysBetween(v.day, t) <= 3)) out.push({ o: 2, p, tab: 'items', title: `${p.client} approved`, sub: p.title, acts: p.status === 'Delivered' ? '' : `<button type="button" class="btn sm" data-status="${p.id}" data-to="Delivered">Mark delivered</button>` });
-    if (p.status === 'Inquiry' && !(p.date && p.date < t)) out.push({ o: 5, p, title: `Answer ${p.client}`, sub: `Inquiry${p.type ? ' · ' + p.type : ''}${p.date ? ' · ' + fmtDate(p.date) : ''}`, acts: openBtn(p) });
   });
   deliverGroups().filter(g => !withClient(g.p)).forEach(({ p, open, allDone }) => {
     const due = open.filter(i => i.due && i.due <= week).sort((a, b) => a.due.localeCompare(b.due)), d = due.length && due[0].due;
@@ -806,7 +807,7 @@ function renderProjects() {
     <input type="search" id="q" placeholder="Search client, project, phone, notes…" value="${esc(ui.q)}" aria-label="Search projects">
     ${ui.client ? `<button class="chip" aria-pressed="true" id="clearClient">${esc(ui.client)} ✕</button>` : ''}
   </div>
-  ${board ? `<div class="chips kbar" role="group" aria-label="Stages"><span class="kjump chips">${cols.map(c => `<button class="chip" data-kcol="${c}">${c}<span class="n">${searched(db.projects).filter(p => p.status === c).length}</span></button>`).join('')}</span>
+  ${board ? `<div class="chips kbar" role="group" aria-label="Stages"><span class="kjump chips">${cols.map(c => `<button class="chip" data-kcol="${c}">${stageName(c)}<span class="n">${searched(db.projects).filter(p => p.status === c).length}</span></button>`).join('')}</span>
       <button class="chip" data-kcancel aria-pressed="${!!ui.showCancelled}">Show cancelled</button></div>
     <div class="board" id="board"></div>`
     : `<div class="chips" role="group" aria-label="Filter">${Object.keys(labels).map(k => `<button class="chip" data-filter="${k}" aria-pressed="${ui.filter === k}">${labels[k]}<span class="n">${counts[k]}</span></button>`).join('')}</div>
@@ -816,26 +817,25 @@ function renderProjects() {
   const cc = $('#clearClient'); if (cc) cc.onclick = () => { ui.client = ''; renderProjects(); };
 }
 // Grouped by stage: what is booked, then what is in your hands, then what isn't confirmed yet.
-const STAGES = ['Booked', 'Shot', 'Editing', 'Quoted', 'Inquiry', 'Delivered', 'Cancelled'];
-const STAGE_NAME = { Booked: 'Booked', Shot: 'Shot, to edit', Editing: 'Editing', Quoted: 'Quote sent', Inquiry: 'Inquiries', Delivered: 'Delivered', Cancelled: 'Cancelled' };
+const STAGES = ['Booked', 'Editing', 'Quoted', 'Delivered', 'Cancelled'];
 function drawRows() {
   const rows = filteredProjects();
-  $('#rows').innerHTML = STAGES.map(s => { const ps = rows.filter(p => p.status === s); return ps.length ? `<h2 class="stage">${STAGE_NAME[s]} <span>${ps.length}</span></h2>${ps.map(projectRow).join('')}` : ''; }).join('')
+  $('#rows').innerHTML = STAGES.map(s => { const ps = rows.filter(p => p.status === s); return ps.length ? `<h2 class="stage">${s === 'Quoted' ? 'Quotations' : s} <span>${ps.length}</span></h2>${ps.map(projectRow).join('')}` : ''; }).join('')
     || '<div class="empty"><b>No projects here</b>Try another filter, or add a booking.</div>';
 }
 
 // ───────────────────────────── pipeline board ─────────────────────────────
 // One column per stage. Drag a card to another column, or use its button to move it one stage on.
-const NEXT = { Inquiry: ['Booked', 'Confirm booking'], Quoted: ['Booked', 'Client accepted'], Booked: ['Shot', 'Mark shot'], Shot: ['Editing', 'Start editing'], Editing: ['Delivered', 'Mark delivered'] };
+const NEXT = { Quoted: ['Booked', 'Client accepted'], Booked: ['Editing', 'Shoot done'], Editing: ['Delivered', 'Mark delivered'] };
 function kcard(p) {
   const t = today(), [pay, payCls] = payState(p), its = itemsOf(p.id), done = its.filter(i => !isOpen(i)).length;
   const late = its.filter(i => isOpen(i) && i.due && i.due < t).length;
-  const passed = p.date && p.date < t && ['Inquiry', 'Quoted', 'Booked'].includes(p.status), nx = NEXT[p.status];
-  const dep = ['Inquiry', 'Quoted', 'Booked'].includes(p.status) && !p.marketing ? depositOf(p) : null;
+  const passed = p.date && p.date < t && ['Quoted', 'Booked'].includes(p.status), nx = NEXT[p.status];
+  const dep = ['Quoted', 'Booked'].includes(p.status) && !p.marketing ? depositOf(p) : null;
   return `<div class="kcard" draggable="true" data-open="${p.id}" data-id="${p.id}" role="button" tabindex="0">
     ${cover(p)}<b>${esc(p.title || p.client)}</b><small>${esc(p.client)}${p.type ? ' · ' + esc(p.type) : ''}</small>
     <span class="kdate ${passed ? 'late' : ''}">${p.date ? fmtDate(p.date) : 'No date'}${timeAndHours(p) ? ' · ' + timeAndHours(p) : ''}</span>
-    <div class="ktags">${reviewTag(p)}${!booked(p) ? '' : `<span class="tag ${payCls}">${pay}</span>`}${its.length && ['Shot', 'Editing', 'Delivered'].includes(p.status) ? `<span class="tag ${done === its.length ? 't-ok' : 't-mute'}">${done}/${its.length} delivered</span>` : ''}${late ? `<span class="tag t-bad">${late} late</span>` : ''}${passed ? '<span class="tag t-warn">Date passed</span>' : ''}${dep && dep.left ? `<span class="tag ${dep.due && dep.due < t ? 't-bad' : 't-warn'}">Deposit ${dep.due && dep.due < t ? 'late' : 'due'}</span>` : ''}${p.marketing ? '<b>Free</b>' : p.price ? `<b>${money(net(p))}</b>` : ''}</div>
+    <div class="ktags">${reviewTag(p)}${!booked(p) ? '' : `<span class="tag ${payCls}">${pay}</span>`}${its.length && ['Editing', 'Delivered'].includes(p.status) ? `<span class="tag ${done === its.length ? 't-ok' : 't-mute'}">${done}/${its.length} delivered</span>` : ''}${late ? `<span class="tag t-bad">${late} late</span>` : ''}${passed ? '<span class="tag t-warn">Date passed</span>' : ''}${dep && dep.left ? `<span class="tag ${dep.due && dep.due < t ? 't-bad' : 't-warn'}">Deposit ${dep.due && dep.due < t ? 'late' : 'due'}</span>` : ''}${p.marketing ? '<b>Free</b>' : p.price ? `<b>${money(net(p))}</b>` : ''}</div>
     ${nx ? `<button type="button" class="btn sm knext" data-status="${p.id}" data-to="${nx[0]}">${nx[1]}</button>` : ''}</div>`;
 }
 function drawBoard() {
@@ -849,7 +849,7 @@ function drawBoard() {
     const ps = rows.filter(p => p.status === s).sort(ACTIVE.includes(s) ? asc : desc);
     const shown = ACTIVE.includes(s) || narrowed ? ps : ps.slice(0, 12);
     const val = ps.filter(p => !p.marketing).reduce((sum, p) => sum + net(p), 0);
-    return `<section class="kcol" data-col="${s}" id="col-${s}" aria-label="${s}"><div class="kh"><span class="tag ${STATUS_TAG[s]}">${s}</span><b>${ps.length}</b><small>${val ? money(val) : ''}</small></div>
+    return `<section class="kcol" data-col="${s}" id="col-${s}" aria-label="${stageName(s)}"><div class="kh"><span class="tag ${STATUS_TAG[s]}">${stageName(s)}</span><b>${ps.length}</b><small>${val ? money(val) : ''}</small></div>
       <div class="klist">${shown.map(kcard).join('') || '<p class="kempty">Nothing here</p>'}
       ${ps.length > shown.length ? `<button class="linkbtn" data-filter="${s === 'Delivered' ? 'delivered' : 'all'}">${ps.length - shown.length} older in the list →</button>` : ''}</div></section>`;
   }).join('');
@@ -877,7 +877,7 @@ function calendarSection() {
   const start = new Date(first); start.setDate(1 - first.getDay());
   const byDay = {};
   const add = (d, e) => { (byDay[d] = byDay[d] || []).push(e); };
-  db.projects.filter(p => p.date && p.status !== 'Cancelled').forEach(p => add(p.date, { kind: p.marketing || !booked(p) ? 'free' : 'shoot', p, label: `${booked(p) ? '' : p.status === 'Quoted' ? 'Quote: ' : 'Inquiry: '}${p.time ? fmtTime(p.time).replace(':00', '') + ' ' : ''}${p.client}` }));
+  db.projects.filter(p => p.date && p.status !== 'Cancelled').forEach(p => add(p.date, { kind: p.marketing || !booked(p) ? 'free' : 'shoot', p, label: `${booked(p) ? '' : 'Quote: '}${p.time ? fmtTime(p.time).replace(':00', '') + ' ' : ''}${p.client}` }));
   db.items.filter(i => i.due && isOpen(i)).forEach(i => { const p = project(i.projectId); if (booked(p)) add(i.due, { kind: 'due', p, label: `Due: ${itemLabel(i)}` }); });
   let cells = '';
   for (let k = 0; k < 42; k++) {
@@ -896,9 +896,9 @@ function calendarSection() {
   <div class="ph"><small>${monthShoots.length} shoot${monthShoots.length === 1 ? '' : 's'} in ${MONTHS[m - 1]}</small>
     <div class="calnav"><button class="x" data-cal="-1" aria-label="Previous month">‹</button><span class="ttl">${MONTHS[m - 1]} ${y}</span><button class="x" data-cal="1" aria-label="Next month">›</button><button class="btn sm ghost" data-cal="0">Today</button></div></div>
     <div class="cal">${DAYS.map(d => `<div class="cal-h">${d}</div>`).join('')}${cells}</div>
-    <div class="legend"><span><i style="background:var(--accent)"></i>Paid shoot</span><span><i style="background:var(--gray)"></i>Free shoot, inquiry or quote</span><span><i style="border:1px solid var(--info)"></i>Delivery due</span></div>
+    <div class="legend"><span><i style="background:var(--accent)"></i>Paid shoot</span><span><i style="background:var(--gray)"></i>Free shoot or quotation</span><span><i style="border:1px solid var(--info)"></i>Delivery due</span></div>
   ${ui.calSel ? `<div class="cal-day"><div class="ph"><h2>${fmtDate(ui.calSel)}</h2><button class="btn sm primary" data-add-day="${ui.calSel}">+ Book this day</button></div>
-    ${sel ? `<div class="mini">${sel.map(e => `<div class="mini-it" data-open="${e.p.id}"><div><b>${esc(e.kind === 'due' ? e.label : e.p.title)}</b><small>${esc(e.p.client)}${e.p.location && !/^https?:/.test(e.p.location) ? ' · ' + esc(e.p.location) : ''}</small></div><div class="r">${e.kind === 'due' ? '<span class="tag t-info">Delivery</span>' : `<span class="tag ${STATUS_TAG[e.p.status]}">${e.p.status}</span>`}<small>${e.p.time && e.kind !== 'due' ? fmtTime(e.p.time) : ''}</small></div></div>`).join('')}</div>` : '<div class="empty"><b>Free day</b>Nothing booked.</div>'}
+    ${sel ? `<div class="mini">${sel.map(e => `<div class="mini-it" data-open="${e.p.id}"><div><b>${esc(e.kind === 'due' ? e.label : e.p.title)}</b><small>${esc(e.p.client)}${e.p.location && !/^https?:/.test(e.p.location) ? ' · ' + esc(e.p.location) : ''}</small></div><div class="r">${e.kind === 'due' ? '<span class="tag t-info">Delivery</span>' : `<span class="tag ${STATUS_TAG[e.p.status]}">${stageName(e.p.status)}</span>`}<small>${e.p.time && e.kind !== 'due' ? fmtTime(e.p.time) : ''}</small></div></div>`).join('')}</div>` : '<div class="empty"><b>Free day</b>Nothing booked.</div>'}
   </div>` : ''}`;
 }
 
@@ -1037,7 +1037,7 @@ function chartsBody() {
   const leadB = LEAD.map(([label, title, a, b]) => ({ label, title, v: { n: leads.filter(d => d >= a && d <= b).length } }));
   const created = db.projects.filter(p => inRange(String(p.created).slice(0, 10)));
   const won = created.filter(booked).length;
-  const stages = ['Inquiry', 'Quoted', 'Booked', 'Shot', 'Editing'].map(sg => ({ k: sg, v: db.projects.filter(p => p.status === sg).length }))
+  const stages = ACTIVE.map(sg => ({ k: sg, v: db.projects.filter(p => p.status === sg).length }))
     .concat([{ k: 'Delivered', v: db.projects.filter(p => p.status === 'Delivered' && inRange(p.date)).length, sub: per }]);
   const its = db.items.filter(i => live.some(p => p.id === i.projectId));
   const lateN = its.filter(i => isOpen(i) && i.due && i.due < t).length;
@@ -1052,7 +1052,7 @@ function chartsBody() {
     <div class="kpi"><small>Shoots</small><b>${live.length}</b><em>${paidP.length} paid · ${free.length} free</em></div>
     <div class="kpi"><small>Received</small><b>${money(st.received)}</b><em>${pct(st.profit, st.received)}% kept as profit</em></div>
     <div class="kpi"><small>Clients</small><b>${newC + backC}</b><em>${newC} new · ${backC} came back</em></div>
-    <div class="kpi"><small>Inquiries won</small><b>${pct(won, created.length)}%</b><em>${won} of ${plural(created.length, 'new project')}</em></div>
+    <div class="kpi"><small>Quotations won</small><b>${pct(won, created.length)}%</b><em>${won} of ${plural(created.length, 'new project')}</em></div>
   </div>
   <h2 class="chart-h">Money</h2>
   ${panel('Received, spent &amp; profit', `${per} · by ${bucketUnit(bks).toLowerCase()}`, moneyChart(slice))}
@@ -1064,7 +1064,7 @@ function chartsBody() {
   ${panel('Shoots', `${per} · by ${bucketUnit(bks).toLowerCase()}`, columnChart(slice, [{ k: 'paid', name: 'Paid', color: 'var(--accent)' }, { k: 'free', name: 'Free for your page', color: GRAY }], { stack: true, label: 'Shoots over time', h: 200 }))}
   <div class="cols2">
     ${panel('Pipeline right now', 'projects at each stage', barList(stages.map(x => ({ k: x.k, v: x.v, sub: x.sub || '', attr: 'data-go="projects/board" role="button" tabindex="0"' })), '', nf))}
-    ${panel('Inquiries → bookings', `new projects ${per.toLowerCase()}`, stackBar([{ name: 'Booked', v: won, c: 'var(--accent)' }, { name: 'Still an inquiry or quote', v: created.filter(p => ['Inquiry', 'Quoted'].includes(p.status)).length, c: GRAY }, { name: 'Cancelled', v: created.filter(p => p.status === 'Cancelled').length, c: GRAY2 }], 'No new projects in this period'))}
+    ${panel('Quotations → bookings', `new projects ${per.toLowerCase()}`, stackBar([{ name: 'Booked', v: won, c: 'var(--accent)' }, { name: 'Still a quotation', v: created.filter(p => p.status === 'Quoted').length, c: GRAY }, { name: 'Cancelled', v: created.filter(p => p.status === 'Cancelled').length, c: GRAY2 }], 'No new projects in this period'))}
   </div>
   <div class="cols2">
     ${panel('Busiest days', `shoots by weekday · ${per.toLowerCase()}`, live.length ? columnChart(days, [{ k: 'n', name: 'Shoots', color: 'var(--accent)' }], { w: half, h: 190, label: 'Shoots by weekday' }) : '<div class="empty">No shoots in this period</div>')}
@@ -1337,7 +1337,7 @@ function openClient(key) {
     </section>
     <section class="dr-sec"><h3>Projects</h3>
       <div class="mini">${projs.map(p => `<div class="mini-it" data-open="${p.id}" role="button" tabindex="0"><div><b>${esc(p.title || p.type)}</b><small>${esc(p.code)} · ${p.date ? fmtDate(p.date) : 'no date'} · ${esc(p.type)}${p.marketing ? ' · free shoot' : ''}</small></div>
-        <div class="r"><span class="tag ${STATUS_TAG[p.status]}">${p.status}</span>${balance(p) ? `<br><small class="late">owes ${money(balance(p))}</small>` : ''}</div></div>`).join('')}</div>
+        <div class="r"><span class="tag ${STATUS_TAG[p.status]}">${stageName(p.status)}</span>${balance(p) ? `<br><small class="late">owes ${money(balance(p))}</small>` : ''}</div></div>`).join('')}</div>
     </section>
     ${open.length ? `<section class="dr-sec"><h3>Still to deliver</h3><div class="mini">${open.map(i => `<div class="mini-it" data-open="${i.projectId}"><div><b>${esc(itemLabel(i))}</b><small>${esc(project(i.projectId).title)}${i.due ? ' · due ' + fmtDate(i.due) : ''}</small></div><div class="r"><span class="tag t-warn">${i.status}</span></div></div>`).join('')}</div></section>` : ''}
     <section class="dr-sec"><h3>Invoices &amp; quotes</h3>
@@ -1353,11 +1353,11 @@ function deliverGroups() {
   const t = today();
   return db.projects.filter(booked).map(p => {
     const its = itemsOf(p.id), open = its.filter(isOpen);
-    const shotOrEditing = ['Shot', 'Editing'].includes(p.status);
+    const editing = p.status === 'Editing';
     return {
       p, its, open, late: open.filter(i => i.due && i.due < t).length,
       next: open.map(i => i.due).filter(Boolean).sort()[0] || '',
-      allDone: its.length > 0 && !open.length && shotOrEditing, empty: !its.length && shotOrEditing,
+      allDone: its.length > 0 && !open.length && editing, empty: !its.length && editing,
     };
   }).filter(g => g.open.length || g.allDone || g.empty)
     .sort((a, b) => (b.late > 0) - (a.late > 0) || (a.next || '9999').localeCompare(b.next || '9999') || dayOf(a.p).localeCompare(dayOf(b.p)));
@@ -1391,7 +1391,7 @@ function deliverSection() {
       : late ? `<span class="tag t-bad">${daysBetween(next, t)} days late</span>` : next ? `<span class="tag ${next <= week ? 't-warn' : 't-mute'}">${next === t ? 'today' : fmtDate(next)}</span>` : '<span class="tag t-mute">No date</span>';
     return `<details class="dl-group" data-keep="dl:${p.id}" ${ui.open.has('dl:' + p.id) ? 'open' : ''}>
       <summary class="dl-head"><div><b>${esc(p.title || p.client)}</b><small>${its.length ? `${done}/${its.length} · ` : ''}${esc(leftSummary(p.id) || p.client)}</small></div>${what}</summary>
-      <div class="dl-sub"><small>${esc(p.client)} · ${p.date ? 'shot ' + fmtDate(p.date) : 'no shoot date'} · ${p.status}</small><button type="button" class="linkbtn" data-open="${p.id}" data-ptab="items">Open project ›</button></div>
+      <div class="dl-sub"><small>${esc(p.client)} · ${p.date ? 'shot ' + fmtDate(p.date) : 'no shoot date'} · ${stageName(p.status)}</small><button type="button" class="linkbtn" data-open="${p.id}" data-ptab="items">Open project ›</button></div>
       ${show.length ? `<div class="dl-list">${show.map(deliverItem).join('')}</div>` : ''}
       ${allDone ? `<div class="dl-done">Everything is delivered. <button class="btn sm" data-status="${p.id}" data-to="Delivered">Close project as Delivered</button>${waBtn(p, 'ready', 'Send “files ready”')}</div>` : ''}
       ${empty ? '<p class="fine">Nothing listed yet. Add what you owe this client so nothing is forgotten.</p>' : ''}
@@ -1648,7 +1648,7 @@ function openProject(id, preset, tab, then) {
       <label class="field"><span>Project name</span><input id="f-title" value="${esc(p.title)}" placeholder="e.g. Wedding – Sara & Karim"></label>
       ${packages().length ? `<label class="field"><span>Package</span><select id="f-pkg">${pkgOptions(isNew ? 'No package' : 'Apply a package…', isNew && preset ? preset._pkg : '')}</select></label>` : ''}
       <div class="grid2"><label class="field"><span>Type</span><select id="f-type">${opt(list('types'), p.type)}</select></label>
-        <label class="field"><span>Status</span><select id="f-status">${opt(STATUSES, p.status)}</select></label>
+        <label class="field"><span>Status</span><select id="f-status">${STATUSES.map(x => `<option value="${x}" ${x === p.status ? 'selected' : ''}>${stageName(x)}</option>`).join('')}</select></label>
         <label class="field"><span>Date</span><input id="f-date" type="date" value="${esc(p.date)}"></label>
         <label class="field"><span>Time</span><input id="f-time" type="time" value="${esc(p.time)}"></label></div>
       <label class="field"><span>How long (hours)</span><input id="f-hours" type="number" inputmode="decimal" min="0" step="0.5" value="${p.hours || ''}" placeholder="e.g. 3" ${hasCol('hours') ? '' : 'disabled'}></label>
@@ -1721,7 +1721,7 @@ function openProject(id, preset, tab, then) {
     const now = normP({ ...p, price: val('price'), discount: val('discount'), paid: val('paid'), status: $('#f-status').value, marketing: $('#f-marketing').checked });
     const price = net(now), list = now.price, off = list - price, paid = now.paid, ex = num(val('expenses')) + crew.reduce((s, c) => s + num(c.fee), 0) + linkedCost(p.id);
     const [pay, payCls] = payState(now), bal = balance(now);
-    $('#pSub').innerHTML = `<span class="tag ${STATUS_TAG[now.status]}">${now.status}</span>${booked(now) || now.marketing ? `<span class="tag ${payCls}">${pay}</span>` : ''}`;
+    $('#pSub').innerHTML = `<span class="tag ${STATUS_TAG[now.status]}">${stageName(now.status)}</span>${booked(now) || now.marketing ? `<span class="tag ${payCls}">${pay}</span>` : ''}`;
     const lx = expensesOf(p.id);
     $('#moneySum').innerHTML = `${off ? `<div><small>Client pays</small><b>${money(price)}</b><small>${discLabel(now.discount)} off ${money(list)}</small></div>` : ''}<div><small>Balance</small><b style="color:${price - paid > 0 ? 'var(--bad)' : 'var(--ok)'}">${money(Math.max(0, price - paid))}</b></div><div><small>Profit${crew.length || lx.length ? ' after costs' : ''}</small><b>${money(price - ex)}</b></div><div><small>Margin</small><b>${price ? Math.round((price - ex) / price * 100) : 0}%</b></div>`;
     if (isNew) return;
@@ -1739,10 +1739,10 @@ function openProject(id, preset, tab, then) {
     $('#lxAdd').onclick = () => openExpense(null, { projectId: p.id, date: today() }, drawMoney);
     $('#ovMoney').innerHTML = now.marketing ? '<div><small>Free shoot</small><b>For your page</b></div>'
       : `<div><small>Price</small><b>${money(price)}</b>${off ? `<small>${discLabel(now.discount)} off ${money(list)}</small>` : ''}</div><div><small>Received</small><b>${money(paid)}</b></div><div><small>Balance</small><b style="color:${bal ? 'var(--bad)' : 'var(--ok)'}">${money(bal)}</b></div>`;
-    $('#ovActs').innerHTML = `${['Inquiry', 'Quoted'].includes(now.status) ? `<button type="button" class="btn sm primary" id="ovBook">${now.status === 'Quoted' ? 'Client accepted' : 'Confirm booking'}</button>` : ''}${dep && dep.left ? '<button type="button" class="btn sm" id="ovDep">Deposit paid</button>' : ''}${bal && !now.marketing ? '<button type="button" class="btn sm" id="ovPaid">Mark paid</button>' : ''}${dep && dep.left ? waBtn(p, 'deposit', 'Deposit reminder') : ''}${waBtn(p, 'confirm', 'Confirm booking')}${waBtn(p, 'remind', 'Shoot reminder')}${bal ? waBtn(p, 'pay', 'Payment reminder') : ''}${waBtn(p, 'ready', 'Files ready')}`
+    $('#ovActs').innerHTML = `${now.status === 'Quoted' ? `<button type="button" class="btn sm primary" id="ovBook">Client accepted</button>` : ''}${dep && dep.left ? '<button type="button" class="btn sm" id="ovDep">Deposit paid</button>' : ''}${bal && !now.marketing ? '<button type="button" class="btn sm" id="ovPaid">Mark paid</button>' : ''}${dep && dep.left ? waBtn(p, 'deposit', 'Deposit reminder') : ''}${waBtn(p, 'confirm', 'Confirm booking')}${waBtn(p, 'remind', 'Shoot reminder')}${bal ? waBtn(p, 'pay', 'Payment reminder') : ''}${waBtn(p, 'ready', 'Files ready')}`
       || '<p class="fine">Add a phone number and save to send WhatsApp messages from here.</p>';
     const od = $('#ovDep');
-    // Getting the deposit, or the client saying yes, turns an inquiry or quote into a booking.
+    // Getting the deposit, or the client saying yes, turns a quotation into a booking.
     const book = () => { if (!booked(normP({ ...now, status: $('#f-status').value }))) $('#f-status').value = 'Booked'; };
     if (od) od.onclick = () => { $('#f-paid').value = Math.max(paid, dep.amt); book(); drawMoney(); if (save(false)) toast(`${val('client')}: deposit received`); };
     const ob = $('#ovBook');
@@ -1831,7 +1831,7 @@ function openProject(id, preset, tab, then) {
     saveProject(out, its, team);
     saveClientInfo(out, { trn: val('trn'), address: $('#f-caddr').value });
     if (close && isNew && out.status === 'Quoted') { closeLayers(); render(); openProject(out.id, null, 'docs', 'quote'); }
-    else if (close) { closeLayers(); render(); toast(isNew ? (out.status === 'Inquiry' ? 'Inquiry added' : 'Booking added') : 'Saved'); } else { Object.assign(p, out); pays = out.payments; paysPaid = out.paid; items = itemsOf(p.id).map(i => ({ ...i })); crew = crewOf(p.id).map(c => ({ ...c })); drawItems(); drawCrew(); ui.keepScroll = true; render(); drawMoney(); drawPhoto(); drawLink(); clean = state(); }
+    else if (close) { closeLayers(); render(); toast(isNew ? 'Booking added' : 'Saved'); } else { Object.assign(p, out); pays = out.payments; paysPaid = out.paid; items = itemsOf(p.id).map(i => ({ ...i })); crew = crewOf(p.id).map(c => ({ ...c })); drawItems(); drawCrew(); ui.keepScroll = true; render(); drawMoney(); drawPhoto(); drawLink(); clean = state(); }
     return true;
   };
   // The usual deliverables for the chosen type: ticked on a new booking, a one-tap add on an existing one.
@@ -1964,7 +1964,7 @@ function openQuickAdd(date) {
     const its = !$('#q-tpl').checked ? [] : v._pkg ? parseItems(pkgOf(v._pkg).items, p.date, p.id) : tplItems(p.type, p.date, p.id);
     saveProject(p, its); closeLayers(); render();
     if (p.status === 'Quoted') { openProject(p.id, null, 'docs', 'quote'); return; }
-    toast(`${p.code}${p.status === 'Inquiry' ? ' inquiry' : ''} added${p.date ? ' for ' + fmtDate(p.date) : ''}${its.length ? ` with ${its.length} deliverable${its.length === 1 ? '' : 's'}` : ''}`);
+    toast(`${p.code} added${p.date ? ' for ' + fmtDate(p.date) : ''}${its.length ? ` with ${its.length} deliverable${its.length === 1 ? '' : 's'}` : ''}`);
   };
 }
 
@@ -1979,7 +1979,7 @@ function searchAll(q) {
   const ptitle = id => { const p = project(id); return p ? p.title : ''; };
   return [
     ['Projects', db.projects.filter(p => hit(p.code, p.client, p.title, p.type, p.location, p.notes, p.email, p.instagram, p.phone, phoneKeys(p.phone), p.status, fmtDate(p.date)))
-      .map(p => ({ go: 'p:' + p.id, d: dayOf(p), b: p.title || p.client, s: `${p.client} · ${p.code} · ${p.date ? fmtDate(p.date) : 'no date'}`, r: `<span class="tag ${STATUS_TAG[p.status]}">${p.status}</span>` }))],
+      .map(p => ({ go: 'p:' + p.id, d: dayOf(p), b: p.title || p.client, s: `${p.client} · ${p.code} · ${p.date ? fmtDate(p.date) : 'no date'}`, r: `<span class="tag ${STATUS_TAG[p.status]}">${stageName(p.status)}</span>` }))],
     ['Clients', [...clientMap().values()].filter(c => hit(c.name, c.phone, phoneKeys(c.phone), c.email, c.instagram))
       .map(c => ({ go: 'c:' + c.key, d: c.last, b: c.name, s: `${c.n} project${c.n === 1 ? '' : 's'}${c.phone ? ' · ' + c.phone : ''}`, r: c.owed ? `<span class="tag t-bad">owes ${money(c.owed)}</span>` : '' }))],
     ['Deliverables', db.items.filter(i => project(i.projectId) && hit(i.title, i.type, i.notes, ptitle(i.projectId), project(i.projectId).client))
@@ -2003,7 +2003,7 @@ function openSearch() {
     const q = ui.sq = $('#sq').value.trim();
     if (!q) {
       const recent = [...db.projects].sort((a, b) => (b.updated || b.created).localeCompare(a.updated || a.created)).slice(0, 6);
-      $('#sres').innerHTML = recent.length ? `<div class="s-g">Recently changed</div>${recent.map(p => row({ go: 'p:' + p.id, b: p.title || p.client, s: `${p.client} · ${p.code}`, r: `<span class="tag ${STATUS_TAG[p.status]}">${p.status}</span>` })).join('')}` : '';
+      $('#sres').innerHTML = recent.length ? `<div class="s-g">Recently changed</div>${recent.map(p => row({ go: 'p:' + p.id, b: p.title || p.client, s: `${p.client} · ${p.code}`, r: `<span class="tag ${STATUS_TAG[p.status]}">${stageName(p.status)}</span>` })).join('')}` : '';
     } else {
       const groups = searchAll(q);
       $('#sres').innerHTML = groups.length ? groups.map(([g, rows]) => `<div class="s-g">${g} <span class="n">${rows.length}</span></div>${rows.slice(0, 5).map(row).join('')}
